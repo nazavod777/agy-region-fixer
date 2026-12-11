@@ -129,10 +129,19 @@ xml_esc() { sed 's|&|\&amp;|g; s|<|\&lt;|g; s|>|\&gt;|g' <<<"$1"; }
 
 # Run in a private session: interactive shells must not stop on the caller's terminal.
 # The verified Python works on Linux and macOS without timeout/setsid dependencies.
+#   run_with_timeout SECS CMD...  — SECS from the start, then up to 1 s of TERM grace.
+#   run_with_timeout --deadline MONOTONIC CMD...  — never past the monotonic time
+#     MONOTONIC (from deadline_after): nothing starts once it has passed, the
+#     TERM-to-KILL grace fits before it, and an argument spelled {budget} becomes the
+#     seconds left before TERM.
 run_with_timeout() {
-  local secs="$1" timeout_pid rc=0; shift
+  local mode=timeout timeout_pid rc=0
+  if [[ $1 == --deadline ]]; then mode=deadline; shift; fi
+  local limit="$1"; shift
   "$PYBIN" -I -c '
 import os, signal, subprocess, sys, tempfile, time
+TERM_GRACE = 1.0           # longest wait between TERM and KILL (past the limit in timeout mode)
+MAX_DEADLINE_GRACE = 0.25  # deadline mode: TERM goes out this long before the deadline
 cancelled = 0
 def cancel(signum, frame):
     global cancelled
@@ -140,8 +149,21 @@ def cancel(signum, frame):
 signal.signal(signal.SIGINT, cancel)
 signal.signal(signal.SIGTERM, cancel)
 signal.signal(signal.SIGHUP, cancel)
-child = subprocess.Popen(sys.argv[2:], start_new_session=True)
-deadline = time.monotonic() + float(sys.argv[1])
+mode, limit, command = sys.argv[1], float(sys.argv[2]), sys.argv[3:]
+if mode == "deadline":
+    # The caller fixed one OS monotonic deadline; neither a late supervisor start
+    # nor a wall-clock step moves it.
+    kill_at = limit
+    remaining = kill_at - time.monotonic()
+    if remaining <= 0:
+        sys.exit(124)
+    term_at = kill_at - min(MAX_DEADLINE_GRACE, remaining * 0.25)
+    budget = "%.3f" % max(0.1, term_at - time.monotonic())
+    command = [budget if argument == "{budget}" else argument for argument in command]
+child = subprocess.Popen(command, start_new_session=True)
+if mode != "deadline":
+    term_at = time.monotonic() + limit
+    kill_at = term_at + TERM_GRACE
 status = 124
 def signal_session(sig):
     # Shell job control may split one session into several process groups.
@@ -165,7 +187,7 @@ def signal_session(sig):
             for line in listing: send(int(line))
 try:
     while not cancelled:
-        remaining = deadline - time.monotonic()
+        remaining = term_at - time.monotonic()
         if remaining <= 0:
             break
         try:
@@ -178,7 +200,7 @@ finally:
     # TERM-ignoring children must not defeat cancellation or the deadline.
     for sig in (signal.SIGTERM, signal.SIGCONT):
         signal_session(sig)
-    try: child.wait(timeout=1)
+    try: child.wait(timeout=max(0.0, min(TERM_GRACE, kill_at - time.monotonic())))
     except subprocess.TimeoutExpired: pass
     signal_session(signal.SIGKILL)
     child.wait()
@@ -187,7 +209,7 @@ if cancelled:
 elif status < 0:
     status = 128 - status
 sys.exit(status)
-' "$secs" "$@" &
+' "$mode" "$limit" "$@" &
   timeout_pid=$!
   # Waiting on our explicit child lets Bash process signals immediately, including
   # SIGTERM sent only to the installer rather than to the whole terminal group.
@@ -441,25 +463,67 @@ PLISTEOF
 fi
 printf '%s\n' "$PORT" > "$PREFIX/port"   # which port our service sits on (checked on reinstall)
 
-# wait for the CA and for the proxy to be ready
+# wait for the proxy CA and the combined trust bundle (certifi roots + proxy CA)
+trust_files_ready() { [[ -f "$CA_DIR/mitmproxy-ca-cert.pem" && -s "$CA_DIR/mitmproxy-ca-cert.pem" \
+                        && -f "$CA_DIR/ca-bundle.pem" && -s "$CA_DIR/ca-bundle.pem" ]]; }
 for _ in $(seq 1 30); do
-  [[ -f "$CA_DIR/mitmproxy-ca-cert.pem" ]] && break
+  trust_files_ready && break
   sleep 1
 done
-[[ -f "$CA_DIR/mitmproxy-ca-cert.pem" ]] || err "CA was not generated (did the service die? journalctl -u agy-region-fixer / $PREFIX/launchd.err)"
-MITM_OK=0
-for _ in $(seq 1 20); do
-  if curl -s --max-time 5 --cacert "$CA_DIR/mitmproxy-ca-cert.pem" \
-    -x "http://127.0.0.1:$PORT" -o /dev/null https://www.google.com/; then
-    MITM_OK=1; break
-  fi
-  sleep 1
+trust_files_ready \
+  || err "the proxy CA or ca-bundle.pem was not generated (did the service die? see $PREFIX/mitm.log, journalctl -u agy-region-fixer / $PREFIX/launchd.err)"
+# Print the OS monotonic time $1 seconds from now. Bash 3.2 (macOS) has only
+# whole-second $SECONDS, so the verified Python keeps one sub-second monotonic
+# deadline immune to wall-clock adjustments across processes.
+deadline_after() {
+  "$PYBIN" -I -c 'import sys, time; print("%.6f" % (time.monotonic() + float(sys.argv[1])))' "$1"
+}
+# Set LEFT to the seconds (ms precision) before the monotonic deadline $1, capped at $2;
+# fail once the deadline has passed so no probe, verifier or sleep starts after it.
+time_left() {
+  LEFT=$("$PYBIN" -I -c 'import sys, time
+left = min(float(sys.argv[1]) - time.monotonic(), float(sys.argv[2]))
+if left < 0.001: sys.exit(1)
+print("%.3f" % left)' "$1" "$2")
+}
+# The listener answers plain HTTP locally; a short probe keeps a dead port from stalling us.
+proxy_listening() { curl -s --noproxy '*' -o /dev/null --max-time "$1" "http://127.0.0.1:$PORT/"; }
+LISTEN_BUDGET=10   # seconds for the local listener to come up
+LISTEN_DEADLINE=$(deadline_after "$LISTEN_BUDGET")
+while time_left "$LISTEN_DEADLINE" 2 && ! proxy_listening "$LEFT"; do
+  time_left "$LISTEN_DEADLINE" 0.5 || break
+  sleep "$LEFT"
 done
-if [[ $MITM_OK -eq 1 ]]; then
-  say "proxy is alive, MITM works"
-else
-  say "⚠️  MITM check did not pass within 20 s — check the log (journalctl -u agy-region-fixer / $PREFIX/launchd.err)"
-fi
+# Self-check with explicit CONNECT tunnels and one trust file per probe (no curl,
+# capath or NO_PROXY influence): exit 0 — policy OK, 1 — policy broken, 2 — network,
+# 124 — the verifier was stopped at (or not started after) the deadline. One absolute
+# deadline covers every attempt, the verifier with its cleanup, each probe and each
+# sleep; a reachable listener with an unreachable upstream is not retried (the network
+# will not recover within seconds).
+VERIFY_BUDGET=20
+proxy_self_check() {
+  local started=$SECONDS deadline
+  deadline=$(deadline_after "$VERIFY_BUDGET")
+  VERIFY_EXIT=2
+  while time_left "$deadline" "$VERIFY_BUDGET"; do
+    VERIFY_EXIT=0
+    # {budget}: the verifier's own budget ends before the supervisor's TERM.
+    run_with_timeout --deadline "$deadline" "$PYBIN" -I "$PREFIX/addon.py" --verify-proxy --port "$PORT" \
+      --confdir "$CA_DIR" --timeout 5 --total-timeout '{budget}' </dev/null || VERIFY_EXIT=$?
+    (( VERIFY_EXIT == 2 )) || break
+    time_left "$deadline" 2 || break
+    proxy_listening "$LEFT" && break
+    time_left "$deadline" 1 || break
+    sleep "$LEFT"   # the local proxy is not accepting connections yet
+  done
+  VERIFY_ELAPSED=$((SECONDS - started))
+}
+proxy_self_check
+case $VERIFY_EXIT in
+  0) say "proxy is alive, *.googleapis.com MITM + non-Google TLS passthrough OK" ;;
+  2|124) say "⚠️  proxy self-check could not reach the proxy or the internet (gave up after ${VERIFY_ELAPSED} s of a ${VERIFY_BUDGET} s budget) — interception is NOT confirmed (journalctl -u agy-region-fixer / $PREFIX/launchd.err)" ;;
+  *) say "⚠️  proxy self-check FAILED: interception/passthrough policy is wrong (exit $VERIFY_EXIT, details above; journalctl -u agy-region-fixer / $PREFIX/launchd.err)" ;;
+esac
 
 # ---------------------------------------------------------------------------
 say "4/6 Shim for agy (env SSL_CERT_FILE + HTTPS_PROXY, with fallback)"
@@ -514,13 +578,17 @@ resolve_link() {
 sh_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 # shim text for the real binary $1 (absolute path, safe to invoke via a symlink);
-# $2 — directory with the CA certificate as the CLI sees it (default: the prefix's own)
+# $2 — directory with the CA bundle as the CLI sees it (default: the prefix's own).
+# ca-bundle.pem = public roots + the proxy CA: SSL_CERT_FILE replaces the whole trust
+# store in many clients, and every non-Google host is passed through untouched.
+# A missing bundle (or a non-file in its place) or a dead proxy leaves the environment
+# as it was (fail open).
 render_shim() {
   printf '%s\n' '#!/bin/sh' "# $SHIM_MARKER"
   printf 'PORT=%s\nCA_DIR=%s\nREAL=%s\n' "$(sh_quote "$PORT_SH")" "$(sh_quote "${2:-$CA_SH}")" "$(sh_quote "$1")"
   cat <<'SHIMBODY'
-if curl -s --noproxy '*' -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/"; then
-  export SSL_CERT_FILE="$CA_DIR/mitmproxy-ca-cert.pem"
+if [ -f "$CA_DIR/ca-bundle.pem" ] && [ -r "$CA_DIR/ca-bundle.pem" ] && curl -s --noproxy '*' -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/"; then
+  export SSL_CERT_FILE="$CA_DIR/ca-bundle.pem"
   export HTTPS_PROXY="http://127.0.0.1:$PORT"
 fi
 exec "$REAL" "$@"
@@ -622,7 +690,7 @@ wrapper_field() {   # $1 entry, $2 field number (2 = wrapper path, 3 = CA dir)
 # (re)create the wrapper for launcher $1. Idempotent: nothing is written when it is already
 # current, so a heal run triggered by our own write cannot loop
 wrap_entry() {
-  local entry="$1" force="$2" wrapper ca_dir tmp ca_src="$CA_SH/mitmproxy-ca-cert.pem"
+  local entry="$1" force="$2" wrapper ca_dir tmp ca_src="$CA_SH/ca-bundle.pem"
   wrapper="$(wrapper_field "$entry" 2)"; ca_dir="$(wrapper_field "$entry" 3)"
   [[ -n "$wrapper" ]] || { echo "[heal] $entry is a launcher (snap/nix) and no wrapper is registered — rerun the installer"; return 1; }
   [[ -e "$entry" ]] || return 0   # the application was removed: nothing to wrap
@@ -630,13 +698,16 @@ wrap_entry() {
     echo "[heal] $wrapper is not our wrapper — left as is"; return 0
   fi
   if [[ -n "$ca_dir" && "$ca_dir" != "$CA_SH" ]]; then
-    # the CA must sit where the confined app may read it (snap: ~/snap/<name>/common)
+    # the CA bundle must sit where the confined app may read it (snap: ~/snap/<name>/common)
     mkdir -p "$ca_dir" || { echo "[heal] FAILED to create $ca_dir"; return 1; }
-    if ! cmp -s "$ca_src" "$ca_dir/mitmproxy-ca-cert.pem" 2>/dev/null; then
+    if ! cmp -s "$ca_src" "$ca_dir/ca-bundle.pem" 2>/dev/null; then
       tmp="$(mktemp "$ca_dir/.ca.XXXXXX")" || return 1
-      if cp "$ca_src" "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$ca_dir/mitmproxy-ca-cert.pem"; then :
-      else rm -f "$tmp"; echo "[heal] FAILED to copy the CA to $ca_dir"; return 1; fi
+      if cp "$ca_src" "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$ca_dir/ca-bundle.pem"; then :
+      else rm -f "$tmp"; echo "[heal] FAILED to copy the CA bundle to $ca_dir"; return 1; fi
     fi
+    # A legacy mitmproxy-ca-cert.pem copy stays: an older wrapper of this or a sibling
+    # alias may still use it (and keeps working if publishing the new wrapper fails).
+    # unwrap_entry removes it together with the bundle after the last alias.
   fi
   if [[ -f "$wrapper" ]] && [[ "$(cat "$wrapper")" == "$(render_shim "$entry" "$ca_dir")" ]]; then
     [[ "$force" -ne 1 ]] || echo "[heal] wrapper is up to date: $wrapper -> $entry"
@@ -663,7 +734,7 @@ unwrap_entry() {
       [[ "$other_entry" != "$entry" && "$other_ca" == "$ca_dir" ]] || continue
       if [[ -f "$other_wrapper" ]] && is_our_shim "$other_wrapper"; then return 0; fi
     done < "$WRAPPERS_FILE"
-    rm -f "$ca_dir/mitmproxy-ca-cert.pem"; rmdir "$ca_dir" 2>/dev/null || true
+    rm -f "$ca_dir/ca-bundle.pem" "$ca_dir/mitmproxy-ca-cert.pem"; rmdir "$ca_dir" 2>/dev/null || true
   fi
 }
 

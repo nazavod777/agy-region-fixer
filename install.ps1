@@ -257,25 +257,127 @@ New-Item -Path $RUNKEY -Force | Out-Null   # the Run key may be missing on strip
 Set-ItemProperty -Path $RUNKEY -Name "agy-region-fixer" -Value $runCmd
 Start-Process powershell.exe -ArgumentList @("-WindowStyle","Hidden","-ExecutionPolicy","Bypass","-File","`"$PREFIX\run-proxy.ps1`"") -WindowStyle Hidden
 
-# wait for the CA
+# wait for the proxy CA and the combined trust bundle (certifi roots + proxy CA)
 $ca = Join-Path $CA_DIR "mitmproxy-ca-cert.pem"
+$caBundle = Join-Path $CA_DIR "ca-bundle.pem"
+function Test-NonEmptyFile([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+  $item = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+  return ($null -ne $item -and -not $item.PSIsContainer -and $item.Length -gt 0)
+}
 $ok = $false
 for ($i=0; $i -lt 40; $i++) {
-  if (Test-Path $ca) { $ok = $true; break }
+  if ((Test-NonEmptyFile $ca) -and (Test-NonEmptyFile $caBundle)) { $ok = $true; break }
   Start-Sleep 1
 }
-if (-not $ok) { Die "CA was not generated — log: $PREFIX\mitm-stdout.log" }
+if (-not $ok) { Die "the proxy CA or ca-bundle.pem was not generated — logs: $PREFIX\mitm-stdout.log, $PREFIX\mitm.log" }
 
-# MITM check
-# The local CA has no online revocation service. Schannel still verifies the
-# certificate chain; only unavailable revocation distribution points are ignored.
-$mitmOk = $false
-for ($i=0; $i -lt 20; $i++) {
-  curl.exe -s --ssl-revoke-best-effort --max-time 5 --cacert $ca -x "http://127.0.0.1:$PORT" -o NUL https://www.google.com/
-  if ($LASTEXITCODE -eq 0) { $mitmOk = $true; break }
-  Start-Sleep 1
+# Local listener readiness: a TCP connect to 127.0.0.1 with a tight timeout.
+function Test-ProxyListening([int]$TimeoutMilliseconds = 1500) {
+  $client = New-Object System.Net.Sockets.TcpClient([System.Net.Sockets.AddressFamily]::InterNetwork)
+  try {
+    $connect = $client.ConnectAsync("127.0.0.1", $PORT)
+    return ($connect.Wait($TimeoutMilliseconds) -and $client.Connected)
+  } catch {
+    return $false
+  } finally {
+    $client.Close()
+  }
 }
-if ($mitmOk) { Say "proxy is alive, MITM works" } else { Say "MITM check failed — continuing (check $PREFIX\mitm-stdout.log later)" }
+# Milliseconds left on a Stopwatch budget, capped at $Cap (0 once the budget is spent).
+function Get-BudgetLeftMs($Clock, [int]$BudgetMs, [int]$Cap) {
+  $left = [int][Math]::Floor($BudgetMs - $Clock.Elapsed.TotalMilliseconds)
+  return [Math]::Max(0, [Math]::Min($left, $Cap))
+}
+$listenBudgetMs = 10000
+$listenClock = [System.Diagnostics.Stopwatch]::StartNew()
+while ($true) {
+  $left = Get-BudgetLeftMs $listenClock $listenBudgetMs 1500
+  if ($left -le 0 -or (Test-ProxyListening $left)) { break }
+  $left = Get-BudgetLeftMs $listenClock $listenBudgetMs 500
+  if ($left -le 0) { break }
+  Start-Sleep -Milliseconds $left
+}
+
+# Self-check with explicit CONNECT tunnels and one trust file per probe (no curl.exe,
+# Schannel or NO_PROXY influence): exit 0 — policy OK, 1 — policy broken, 2 — network,
+# 124 — the verifier was stopped at (or not started after) the deadline. One shared
+# Stopwatch budget covers every attempt, the verifier with its kill and output
+# collection, each probe and each sleep; a reachable listener with an unreachable
+# upstream is not retried.
+$verifyTimeoutExit = 124
+$verifyCleanupMs = 250    # budget kept back (at most) for kill, reap and output
+$verifyOutputWaitMs = 2000
+function Write-ProcessOutput($Tasks, $Clock, [int]$BudgetMs, [int]$CapMs) {
+  # Wait for the pipes only while budget is left; output still pending then is dropped.
+  $waitMs = Get-BudgetLeftMs $Clock $BudgetMs $CapMs
+  if ($waitMs -gt 0) {
+    try { [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$Tasks, $waitMs) } catch { }
+  }
+  foreach ($task in $Tasks) {
+    if ($task.IsCompleted -and -not $task.IsFaulted -and -not $task.IsCanceled -and $task.Result) {
+      $task.Result.TrimEnd() | Out-Host
+    }
+  }
+}
+function Invoke-ProxySelfCheck($Clock, [int]$BudgetMs) {
+  $left = Get-BudgetLeftMs $Clock $BudgetMs $BudgetMs
+  if ($left -le 0) { return $verifyTimeoutExit }
+  # The kill-and-collect window is reserved inside the budget, not added after it.
+  $reserveMs = [Math]::Min($verifyCleanupMs, [int][Math]::Floor($left / 4))
+  $totalSeconds = [Math]::Max(0.1, ($left - $reserveMs) / 1000.0)
+  $startInfo = New-Object Diagnostics.ProcessStartInfo
+  $startInfo.FileName = "$PREFIX\venv\Scripts\python.exe"
+  $startInfo.Arguments = '-I "' + "$PREFIX\addon.py" + '" --verify-proxy --port ' + $PORT `
+    + ' --confdir "' + $CA_DIR + '" --timeout 5 --total-timeout ' `
+    + $totalSeconds.ToString("0.000", [Globalization.CultureInfo]::InvariantCulture)
+  $startInfo.UseShellExecute = $false
+  $startInfo.CreateNoWindow = $true
+  $startInfo.RedirectStandardOutput = $true
+  $startInfo.RedirectStandardError = $true
+  $process = New-Object Diagnostics.Process
+  $process.StartInfo = $startInfo
+  try {
+    try { [void]$process.Start() }
+    catch { Write-Host "proxy self-check could not start: $($_.Exception.Message)"; return 1 }
+    # Both pipes are drained asynchronously so a full buffer cannot block the verifier.
+    $tasks = @($process.StandardOutput.ReadToEndAsync(), $process.StandardError.ReadToEndAsync())
+    # Re-read the clock: starting Python and its pipes also spends the budget.
+    $waitMs = (Get-BudgetLeftMs $Clock $BudgetMs $BudgetMs) - $reserveMs
+    if ($waitMs -le 0 -or -not $process.WaitForExit($waitMs)) {
+      try { $process.Kill() } catch { }   # it may have exited just now
+      $killLeftMs = Get-BudgetLeftMs $Clock $BudgetMs $verifyCleanupMs
+      if ($killLeftMs -gt 0) { [void]$process.WaitForExit($killLeftMs) }
+      Write-ProcessOutput $tasks $Clock $BudgetMs $verifyCleanupMs
+      return $verifyTimeoutExit
+    }
+    Write-ProcessOutput $tasks $Clock $BudgetMs $verifyOutputWaitMs
+    return $process.ExitCode
+  } finally {
+    try { if (-not $process.HasExited) { $process.Kill() } } catch { }
+    $process.Dispose()
+  }
+}
+$verifyBudgetSeconds = 20
+$verifyBudgetMs = $verifyBudgetSeconds * 1000
+$verifyClock = [System.Diagnostics.Stopwatch]::StartNew()
+$verifyExit = 2
+while ($true) {
+  if ((Get-BudgetLeftMs $verifyClock $verifyBudgetMs $verifyBudgetMs) -le 0) { break }
+  $verifyExit = Invoke-ProxySelfCheck $verifyClock $verifyBudgetMs
+  if ($verifyExit -ne 2) { break }
+  $left = Get-BudgetLeftMs $verifyClock $verifyBudgetMs 1500
+  if ($left -le 0 -or (Test-ProxyListening $left)) { break }
+  $left = Get-BudgetLeftMs $verifyClock $verifyBudgetMs 1000
+  if ($left -le 0) { break }
+  Start-Sleep -Milliseconds $left   # the local proxy is not accepting connections yet
+}
+$verifyElapsed = [int][Math]::Round($verifyClock.Elapsed.TotalSeconds)
+switch ($verifyExit) {
+  0 { Say "proxy is alive, *.googleapis.com MITM + non-Google TLS passthrough OK" }
+  { $_ -eq 2 -or $_ -eq $verifyTimeoutExit } { Say "WARNING: proxy self-check could not reach the proxy or the internet (gave up after $verifyElapsed s of a $verifyBudgetSeconds s budget) — interception is NOT confirmed (check $PREFIX\mitm-stdout.log later)" }
+  default { Say "WARNING: proxy self-check FAILED: interception/passthrough policy is wrong (exit $verifyExit, details above; check $PREFIX\mitm-stdout.log)" }
+}
 
 # The native launcher and its lifecycle helpers are embedded: this installer is
 # the only Windows entrypoint for every supported CLI installation format.
@@ -1173,7 +1275,9 @@ internal static class Launcher
             string ownPath = Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
             Configuration configuration = ReadConfiguration(ownPath);
             ProcessStartInfo start = CreateStartInfo(configuration, arguments);
-            if (IsProxyAlive(configuration.Port))
+            // SSL_CERT_FILE replaces the child's whole trust store: without the bundle
+            // (public roots + proxy CA) the parent environment is kept unchanged.
+            if (File.Exists(configuration.Certificate) && IsProxyAlive(configuration.Port))
             {
                 start.EnvironmentVariables["SSL_CERT_FILE"] = configuration.Certificate;
                 start.EnvironmentVariables["HTTPS_PROXY"] =
@@ -1926,7 +2030,7 @@ WriteNoBom $launcherSourcePath $windowsLauncherSource
 $watcherSourcePath = Join-Path $PREFIX 'windows-watcher.cs'
 WriteNoBom $watcherSourcePath $windowsWatcherSource
 $watcherExecutable = Get-AgyWatcherExecutable -Prefix $PREFIX -SourcePath $watcherSourcePath
-$shimState = Install-AgyWindowsShim -Prefix $PREFIX -Port $PORT -Certificate $ca -SourcePath $launcherSourcePath
+$shimState = Install-AgyWindowsShim -Prefix $PREFIX -Port $PORT -Certificate $caBundle -SourcePath $launcherSourcePath
 if ($shimState) { Say "native shim installed: $($shimState.shimPath) -> $($shimState.target)" }
 
 # --- heal ------------------------------------------------------------------

@@ -17,7 +17,7 @@
 
 > **Обход региональной блокировки Antigravity CLI** — один установщик, который работает на <img src="assets/c-linux.svg" height="20" align="absmiddle" alt="Linux">, <img src="assets/c-macos.svg" height="20" align="absmiddle" alt="macOS"> и <img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows"> и переживает обновления CLI.
 
-Google режет доступ по стране аккаунта. Локальный MITM-прокси вычищает `ineligibleTiers` из ответа `loadCodeAssist` — CLI видит только `allowedTiers` и пускает пользователя. Запросы к Google **не изменяются**, бинарь `agy` **не патчится**.
+Google режет доступ по стране аккаунта. Локальный MITM-прокси вычищает `ineligibleTiers` из ответа `loadCodeAssist` — CLI видит только `allowedTiers` и пускает пользователя. Запросы к Google **не изменяются**, бинарь `agy` **не патчится**. Перехватывается только `*.googleapis.com`: все остальные HTTPS-соединения проходят через прокси **нетронутыми**.
 
 > [!WARNING]
 > Обход регионального ограничения нарушает ToS Google. Используй на свой страх и риск, только со своим аккаунтом и подпиской.
@@ -30,6 +30,7 @@ Google режет доступ по стране аккаунта. Локаль�
 | ⚡ **Самовосстановление по событиям** | изменения файлов запускают восстановление; резервная проверка — каждые пять минут |
 | 🛡️ **Защищённое восстановление** | на Linux снижает привилегии для целей в доступных пользователю каталогах; проверки готовности и блокировка снижают риск гонок |
 | 🔒 **Только localhost** | прокси слушает `127.0.0.1`; чистятся только ответы `*.googleapis.com` |
+| 🎯 **Точечный перехват** | TLS расшифровывается только для `*.googleapis.com`; весь остальной HTTPS передаётся байт в байт, поэтому TLS-отпечатки программ, запущенных из `agy`, не меняются |
 | 🧪 **Межплатформенный CI** | проверки цикла Linux / macOS / Windows: установка → апдейт → heal → удаление |
 | 🧹 **Чистое удаление** | `uninstall` возвращает бинарь на место и убирает всё остальное |
 
@@ -90,7 +91,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (irm https://raw.git
 - <img src="assets/c-curl.svg" height="20" align="absmiddle" alt="curl">, установленный и залогиненный Antigravity CLI
 - 📦 **Любой способ установки `agy`** — установщик ищет его так же, как твоя оболочка (`sudo` прячет `~/.local/bin`, `/snap/bin`, nvm, bun, cargo…):
   - <img src="assets/c-npm.svg" height="20" align="absmiddle" alt="npm"> <img src="assets/c-nodejs.svg" height="20" align="absmiddle" alt="Node.js"> <img src="assets/c-bun.svg" height="20" align="absmiddle" alt="Bun"> <img src="assets/c-homebrew.svg" height="20" align="absmiddle" alt="Homebrew"> <img src="assets/c-cargo.svg" height="20" align="absmiddle" alt="Cargo"> обычный бинарь, ссылка от npm/brew/cargo, `/usr/local/bin/agy` под root → бинарь переносится в `agy.real`, вместо него встаёт shim;
-  - <img src="assets/c-snap.svg" height="20" align="absmiddle" alt="Snap"> <img src="assets/c-nix.svg" height="20" align="absmiddle" alt="Nix"> **snap, Nix** (лаунчер, который нельзя трогать) → лаунчер остаётся как есть, а обёртка ставится раньше него в твоём `PATH` (`~/.local/bin`). Для snap сертификат CA копируется в `~/snap/<имя>/common/agy-region-fixer`, где приложение под ограничениями может его прочитать.
+  - <img src="assets/c-snap.svg" height="20" align="absmiddle" alt="Snap"> <img src="assets/c-nix.svg" height="20" align="absmiddle" alt="Nix"> **snap, Nix** (лаунчер, который нельзя трогать) → лаунчер остаётся как есть, а обёртка ставится раньше него в твоём `PATH` (`~/.local/bin`). Для snap набор корневых сертификатов (`ca-bundle.pem`) копируется в `~/snap/<имя>/common/agy-region-fixer`, где приложение под ограничениями может его прочитать.
 - <img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows"> **Один установщик Windows для всех поддерживаемых форматов:** `install.ps1` определяет обычный EXE, npm `.cmd`/`.ps1`, алиас WindowsApps или shim Scoop. Настоящая обёртка `agy.exe` собирается встроенным компилятором .NET Framework. Обычный бинарь сохраняется как `agy.real.exe`; управляемые лаунчеры сохраняют имена и файлы, а обёртка помещается в `%USERPROFILE%\.agy-region-fixer\bin`. Старые установки с `agy.cmd` мигрируют автоматически.
 - <img src="assets/c-linux.svg" height="20" align="absmiddle" alt="Linux"> systemd и `runuser` или `setpriv` (оба из `util-linux`, есть везде)
 
@@ -99,15 +100,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (irm https://raw.git
 ```mermaid
 flowchart LR
     U([👤 agy]) --> S{{"🪄 shim"}}
-    S -- "прокси жив" --> E["🔐 SSL_CERT_FILE + HTTPS_PROXY"]
+    S -- "прокси жив" --> E["🔐 SSL_CERT_FILE=ca-bundle.pem<br/>+ HTTPS_PROXY"]
     S -- "прокси не отвечает" --> R
     E --> R["📦 agy.real"]
     R --> P["🛰️ mitmproxy 127.0.0.1:PORT<br/>+ addon.py"]
-    P -- "ineligibleTiers → []" --> G[("☁️ *.googleapis.com")]
+    P -- "MITM: ineligibleTiers → []" --> G[("☁️ *.googleapis.com")]
+    P -- "TLS насквозь, без изменений" --> O[("🌐 остальные HTTPS-хосты")]
 ```
 
-- `agy` → shim → если прокси жив, выставляет `SSL_CERT_FILE` (локальный CA) и `HTTPS_PROXY=127.0.0.1:PORT` → настоящий бинарь `agy.real`
-- если прокси не запущен — shim просто зовёт `agy` без прокси: получишь прежнюю ошибку eligibility, но ничего не сломается
+- `agy` → shim → если прокси жив и `ca-bundle.pem` доступен для чтения, выставляет `SSL_CERT_FILE=ca-bundle.pem` и `HTTPS_PROXY=127.0.0.1:PORT` → настоящий бинарь `agy.real`; `NO_PROXY` не трогается
+- прокси расшифровывает TLS, только когда и хост в `CONNECT`, и имя в TLS SNI указывают на один и тот же хост `*.googleapis.com`; в любой другой туннель уходят исходные байты клиента, и клиент получает настоящий сертификат удалённого сервера
+- `ca-bundle.pem` = публичные корневые сертификаты из `certifi` + локальный CA прокси (без его закрытого ключа). Многие клиенты считают `SSL_CERT_FILE` *всем* своим хранилищем доверия, поэтому набор позволяет проверить и хосты Google API (локальный CA), и сайты, идущие насквозь (публичные корни). Прокси пересобирает его при каждом запуске; `mitmproxy-ca-cert.pem` остаётся как есть
+- если прокси не запущен или набора нет — shim просто зовёт `agy` без них: получишь прежнюю ошибку eligibility, но ничего не сломается
 - по умолчанию в лог пишутся только факты чистки (`CLEANED …`)
 
 ## 🩹 Самовосстановление после апдейтов CLI
@@ -180,23 +184,32 @@ $env:AGY_BYPASS_PORT="8081"; powershell -ExecutionPolicy Bypass -File install.ps
 
 🔬 В подробном режиме аддон пишет ещё и **форму** каждого JSON-ответа Google (`SHAPE <метод> <url> <статус> -> {поле: тип}`): только имена и типы полей, значений нет (кроме перечислений вроде `reasonCode` и `tierId`). Если после установки предупреждение осталось, по этим строкам видно, изменилось ли API — приложи `SHAPE` к issue.
 
-Прокси запускает `addon.py` напрямую через Python из venv (`python -I addon.py --port PORT --confdir CA_DIR`) и однократно регистрирует обработчики фильтрации. Автоматическая перезагрузка скриптов mitmdump и ежесекундная проверка файла аддона не используются. Изменения `addon.py` вступают в силу после перезапуска прокси; повторный запуск установщика восстановит файлы и перезапустит его. Свой файл из `AGY_ADDON_URL` по-прежнему может содержать только обработчики mitmproxy: он сохраняется как `custom-addon.py`, а стандартный код запуска однократно загружает его через `--addon`. Изменения этого файла тоже требуют перезапуска прокси. Для удаления используй скрипт uninstall.
+Прокси запускает `addon.py` напрямую через Python из venv (`python -I addon.py --port PORT --confdir CA_DIR`) и однократно регистрирует обработчики фильтрации. Автоматическая перезагрузка скриптов mitmdump и ежесекундная проверка файла аддона не используются. Изменения `addon.py` вступают в силу после перезапуска прокси; повторный запуск установщика восстановит файлы и перезапустит его. Свой файл из `AGY_ADDON_URL` по-прежнему может содержать только обработчики mitmproxy: он сохраняется как `custom-addon.py`, а стандартный код запуска однократно загружает его через `--addon`; перехват только `*.googleapis.com` и `ca-bundle.pem` при этом сохраняются. Содержимое остального HTTPS остаётся зашифрованным (сырой TCP-туннель), поэтому HTTP-обработчики запросов и ответов получают в расшифрованном виде только HTTPS-трафик `*.googleapis.com`; метаданные соединений, например имена хостов из `CONNECT`, обработчикам уровня соединения всё равно видны. Свой аддон выполняется как доверенный Python-код внутри процесса прокси — он не изолирован (не в песочнице). Изменения этого файла тоже требуют перезапуска прокси. Для удаления используй скрипт uninstall.
+
+🧪 **Самопроверка:** установщик запускает её сам; повторить можно в любой момент (Windows: `%USERPROFILE%\.agy-region-fixer\venv\Scripts\python.exe`, macOS: `~/.agy-region-fixer`):
+
+```bash
+/opt/agy-region-fixer/venv/bin/python -I /opt/agy-region-fixer/addon.py --verify-proxy --port "$(cat /opt/agy-region-fixer/port)" --confdir /opt/agy-region-fixer/ca
+```
+
+Она открывает собственные туннели `CONNECT` и в каждой проверке доверяет ровно одному файлу (без curl, системного хранилища и `NO_PROXY`): **A** `www.googleapis.com` перехватывается и проходит проверку через `mitmproxy-ca-cert.pem`; **B** посторонний CA для него отклоняется; **C** `www.google.com` отклоняется одним `mitmproxy-ca-cert.pem` (доказательство прохода насквозь); **D** `www.google.com` и **E** `www.googleapis.com` проходят проверку через `ca-bundle.pem`. Код `0` — всё в порядке, `1` — политика перехвата неверна, `2` — прокси или интернет недоступны (`--strict` превращает `2` в `1`).
 
 ## ⚠️ Ограничения
 
 - <img src="assets/i-windows.svg" height="20" align="absmiddle" alt="Windows"> Если Windows-версия CLI использует лаунчер, после установки открой новый терминал, чтобы обновился пользовательский `PATH`. Программы должны находить установленную обёртку `agy.exe` или запускать её по полному пути; абсолютный запуск исходного управляемого лаунчера обходит её. Системная запись `PATH` может иметь приоритет над пользовательской — проверь, какой `agy` находит приложение.
 - 🧬 Если Google сменит формат ответа (переименует поле или уйдёт в бинарный proto) — аддон перестанет чистить; чинится одной строкой в `addon.py`.
 - 📌 Если `agy` начнёт certificate pinning (Go-клиенты почти никогда) — способ потребует переработки.
+- 🏢 `ca-bundle.pem` содержит публичные корни `certifi` и локальный CA прокси, а не системное хранилище доверия, поэтому корней, которые есть только в системе (корпоративный CA, корпоративная TLS-инспекция), в нём нет. Внутри `agy` клиенты, для которых `SSL_CERT_FILE` — *единственное* хранилище доверия, таким корням не доверяют, и в таких сетях их соединения не пройдут проверку сертификата; клиенты, объединяющие `SSL_CERT_FILE` с другими хранилищами, могут их всё же принять.
 
 ## ✅ Статус тестирования
 
-Задания GitHub Actions на соответствующих ОС по ссылкам ниже прошли успешно. Linux и macOS проверены на `bc1495b`; Windows — на `2cda8ef`, после изменений только в установщике Windows, тестах наблюдателя и шаге CI для Windows.
+Задания GitHub Actions на всех трёх ОС по ссылкам ниже прошли успешно на текущем коде (полная матрица проверена в [запуске 48772981174](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174) перед обновлением ссылок в README).
 
 | <img src="assets/c-ubuntu.svg" height="20" align="absmiddle" alt="ubuntu-latest"> | <img src="assets/c-macos-latest.svg" height="20" align="absmiddle" alt="macos-latest"> | <img src="assets/c-windows-latest.svg" height="20" align="absmiddle" alt="windows-latest"> |
 |:---:|:---:|:---:|
-| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/43772344364/job/132990856460) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/43772344364/job/132990856534) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/43773308497/job/132993835041) |
+| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604078) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604399) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604454) |
 
-Проверки используют тестовую имитацию CLI и охватывают прокси и CA, автоматическое восстановление по событиям, сценарии наблюдателя и удаление. Задание Windows также подтвердило HTTPS через прокси и отклонение неверного CA. Настоящий `agy login` и реальные запросы CLI к API Google в CI не проверяются. Windows работает с правами администратора и отключённым контролем учётных записей (UAC), поэтому планировщик задач под обычной учётной записью и настоящий AppExecAlias остаются непроверенными.
+Проверки используют тестовую имитацию CLI и охватывают прокси, `ca-bundle.pem`, `addon.py --verify-proxy --strict` (все пять проверок A–E: перехват `*.googleapis.com`, отказ чужого CA, сквозной TLS-туннель для остальных доменов и доверие объединённому бандлу), офлайн-регрессии с реальным TLS, автоматическое восстановление по событиям, сценарии наблюдателя и удаление. Настоящий `agy login` и реальные запросы CLI к API Google в CI не проверяются. Windows работает с правами администратора и отключённым контролем учётных записей (UAC), поэтому планировщик задач под обычной учётной записью и настоящий AppExecAlias остаются непроверенными.
 
 Прежняя живая проверка Linux с настоящим CLI и моделью дала `BYPASS_OK`; это исторический результат, а не новая проверка этой версии.
 

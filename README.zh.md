@@ -17,7 +17,7 @@
 
 > **Antigravity CLI 地区限制绕过工具** —— 一个安装脚本，支持 <img src="assets/c-linux.svg" height="20" align="absmiddle" alt="Linux">、<img src="assets/c-macos.svg" height="20" align="absmiddle" alt="macOS"> 和 <img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows">，CLI 更新后依然有效。
 
-Google 会根据账号所在国家限制访问。本地 MITM 代理会从 `loadCodeAssist` 响应中清除 `ineligibleTiers` 字段，CLI 只会看到 `allowedTiers` 并放行。发往 Google 的请求**不会被修改**，`agy` 二进制文件**不会被打补丁**。
+Google 会根据账号所在国家限制访问。本地 MITM 代理会从 `loadCodeAssist` 响应中清除 `ineligibleTiers` 字段，CLI 只会看到 `allowedTiers` 并放行。发往 Google 的请求**不会被修改**，`agy` 二进制文件**不会被打补丁**。只拦截 `*.googleapis.com`：其他所有 HTTPS 连接都会**原样**穿过代理。
 
 > [!WARNING]
 > 绕过地区限制违反 Google 服务条款。风险自负，请仅用于你自己的账号和订阅。
@@ -30,6 +30,7 @@ Google 会根据账号所在国家限制访问。本地 MITM 代理会从 `loadC
 | ⚡ **事件触发自愈** | 文件系统事件触发修复，并保留五分钟备用检查 |
 | 🛡️ **修复保护** | Linux 上对用户可写目录中的目标降低运行权限；就绪检查和锁降低更新竞争风险 |
 | 🔒 **仅限本机** | 代理只监听 `127.0.0.1`；只清理 `*.googleapis.com` 的响应 |
+| 🎯 **精准拦截** | 只对 `*.googleapis.com` 解密 TLS；其他 HTTPS 逐字节转发，因此由 `agy` 启动的工具的 TLS 指纹保持不变 |
 | 🧪 **跨平台 CI** | Linux / macOS / Windows 生命周期工作流：安装 → 更新 → 自愈 → 卸载 |
 | 🧹 **干净卸载** | `uninstall` 会还原二进制文件并删除其余所有内容 |
 
@@ -90,7 +91,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (irm https://raw.git
 - <img src="assets/c-curl.svg" height="20" align="absmiddle" alt="curl">，以及已安装并登录的 Antigravity CLI
 - 📦 **任何方式安装的 `agy`** —— 安装脚本像你自己的 shell 一样查找它（`sudo` 会隐藏 `~/.local/bin`、`/snap/bin`、nvm、bun、cargo 等）：
   - <img src="assets/c-npm.svg" height="20" align="absmiddle" alt="npm"> <img src="assets/c-nodejs.svg" height="20" align="absmiddle" alt="Node.js"> <img src="assets/c-bun.svg" height="20" align="absmiddle" alt="Bun"> <img src="assets/c-homebrew.svg" height="20" align="absmiddle" alt="Homebrew"> <img src="assets/c-cargo.svg" height="20" align="absmiddle" alt="Cargo"> 普通二进制文件、npm/brew/cargo 的链接、root 所有的 `/usr/local/bin/agy` → 二进制文件被移到 `agy.real`，由 shim 取代；
-  - <img src="assets/c-snap.svg" height="20" align="absmiddle" alt="Snap"> <img src="assets/c-nix.svg" height="20" align="absmiddle" alt="Nix"> **snap、Nix**（不能改动的启动器）→ 启动器保持原样，在你的 `PATH` 中更靠前的位置（`~/.local/bin`）放置一个包装脚本。对于 snap，CA 证书会复制到 `~/snap/<名称>/common/agy-region-fixer`，受限应用可以读取该目录。
+  - <img src="assets/c-snap.svg" height="20" align="absmiddle" alt="Snap"> <img src="assets/c-nix.svg" height="20" align="absmiddle" alt="Nix"> **snap、Nix**（不能改动的启动器）→ 启动器保持原样，在你的 `PATH` 中更靠前的位置（`~/.local/bin`）放置一个包装脚本。对于 snap，CA 证书包（`ca-bundle.pem`）会复制到 `~/snap/<名称>/common/agy-region-fixer`，受限应用可以读取该目录。
 - <img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows"> **所有支持格式共用一个 Windows 安装脚本：** `install.ps1` 自动识别普通 EXE、npm `.cmd`/`.ps1`、WindowsApps 别名和 Scoop shim，使用 Windows 自带的 .NET Framework 编译器生成真正的 `agy.exe` 包装器。普通二进制保存为 `agy.real.exe`；受管理的启动器保留原名和文件，包装器放在 `%USERPROFILE%\.agy-region-fixer\bin`。旧的 `agy.cmd` 安装会自动迁移。
 - <img src="assets/c-linux.svg" height="20" align="absmiddle" alt="Linux"> systemd，以及 `runuser` 或 `setpriv`（都包含在 `util-linux` 中）
 
@@ -99,15 +100,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (irm https://raw.git
 ```mermaid
 flowchart LR
     U([👤 agy]) --> S{{"🪄 shim"}}
-    S -- "代理正常" --> E["🔐 SSL_CERT_FILE + HTTPS_PROXY"]
+    S -- "代理正常" --> E["🔐 SSL_CERT_FILE=ca-bundle.pem<br/>+ HTTPS_PROXY"]
     S -- "代理无响应" --> R
     E --> R["📦 agy.real"]
     R --> P["🛰️ mitmproxy 127.0.0.1:PORT<br/>+ addon.py"]
-    P -- "ineligibleTiers → []" --> G[("☁️ *.googleapis.com")]
+    P -- "MITM：ineligibleTiers → []" --> G[("☁️ *.googleapis.com")]
+    P -- "TLS 直通，不做修改" --> O[("🌐 其他 HTTPS 主机")]
 ```
 
-- `agy` → shim → 若代理正常，则设置 `SSL_CERT_FILE`（本地 CA）和 `HTTPS_PROXY=127.0.0.1:PORT` → 真正的二进制 `agy.real`
-- 若代理未运行，shim 会直接调用 `agy`：你会看到原来的资格错误，但不会损坏任何东西
+- `agy` → shim → 若代理正常且 `ca-bundle.pem` 可读，则设置 `SSL_CERT_FILE=ca-bundle.pem` 和 `HTTPS_PROXY=127.0.0.1:PORT` → 真正的二进制 `agy.real`；`NO_PROXY` 保持不变
+- 只有当 `CONNECT` 主机和 TLS SNI 指向同一个 `*.googleapis.com` 主机时，代理才会解密 TLS；其他隧道一律转发客户端的原始字节，客户端收到的是远程服务器自己的证书
+- `ca-bundle.pem` = `certifi` 的公共根证书 + 本地代理 CA（不含其私钥）。许多客户端把 `SSL_CERT_FILE` 当作*全部*信任库，因此该证书包既能验证 Google API 主机（本地 CA），也能验证直通的网站（公共根证书）。代理每次启动时都会重新生成它；`mitmproxy-ca-cert.pem` 保持不变
+- 若代理未运行或证书包缺失，shim 会直接调用 `agy`，不设置这些变量：你会看到原来的资格错误，但不会损坏任何东西
 - 默认日志只记录清理事件（`CLEANED …`）
 
 ## 🩹 CLI 更新后的自愈
@@ -180,23 +184,32 @@ $env:AGY_BYPASS_PORT="8081"; powershell -ExecutionPolicy Bypass -File install.ps
 
 🔬 详细模式下，插件还会记录 Google 每个 JSON 响应的**结构**（`SHAPE <方法> <url> <状态> -> {字段: 类型}`）：只记录字段名和类型，不记录值（`reasonCode`、`tierId` 等枚举除外）。如果安装后警告仍在，这些行可以显示 API 是否变化 —— 请把 `SHAPE` 行附在 issue 中。
 
-代理通过 venv 中的 Python 直接运行 `addon.py`（`python -I addon.py --port PORT --confdir CA_DIR`），并只注册一次过滤钩子。它不使用 mitmdump 的脚本自动重载器，也不会每秒检查插件文件。修改 `addon.py` 后需要重启代理才会生效；重新运行安装脚本可恢复文件并重启代理。自定义 `AGY_ADDON_URL` 仍可提供仅包含 mitmproxy 钩子的插件：文件保存为 `custom-addon.py`，由标准启动程序通过 `--addon` 加载一次。修改该文件后也需要重启代理。需要移除安装时，请使用卸载脚本。
+代理通过 venv 中的 Python 直接运行 `addon.py`（`python -I addon.py --port PORT --confdir CA_DIR`），并只注册一次过滤钩子。它不使用 mitmdump 的脚本自动重载器，也不会每秒检查插件文件。修改 `addon.py` 后需要重启代理才会生效；重新运行安装脚本可恢复文件并重启代理。自定义 `AGY_ADDON_URL` 仍可提供仅包含 mitmproxy 钩子的插件：文件保存为 `custom-addon.py`，由标准启动程序通过 `--addon` 加载一次；仅拦截 `*.googleapis.com` 的策略和 `ca-bundle.pem` 依然生效。其他 HTTPS 内容保持加密（原始 TCP 直通），因此其 HTTP 请求/响应钩子只会收到解密后的 `*.googleapis.com` HTTPS 流量；但连接元数据（例如 `CONNECT` 主机名）仍对其连接级钩子可见。自定义插件作为受信任的 Python 代码在代理进程内运行，不处于沙箱中。修改该文件后也需要重启代理。需要移除安装时，请使用卸载脚本。
+
+🧪 **自检：** 安装脚本会自动运行；也可以随时重新执行（Windows：`%USERPROFILE%\.agy-region-fixer\venv\Scripts\python.exe`，macOS：`~/.agy-region-fixer`）：
+
+```bash
+/opt/agy-region-fixer/venv/bin/python -I /opt/agy-region-fixer/addon.py --verify-proxy --port "$(cat /opt/agy-region-fixer/port)" --confdir /opt/agy-region-fixer/ca
+```
+
+它自行建立 `CONNECT` 隧道，每项检查只信任一个文件（不涉及 curl、系统信任库或 `NO_PROXY`）：**A** `www.googleapis.com` 被拦截，并通过 `mitmproxy-ca-cert.pem` 验证；**B** 无关 CA 对它会被拒绝；**C** 仅用 `mitmproxy-ca-cert.pem` 时 `www.google.com` 被拒绝（证明直通）；**D** `www.google.com` 和 **E** `www.googleapis.com` 通过 `ca-bundle.pem` 验证。退出码 `0` 表示一切正常，`1` 表示拦截策略有误，`2` 表示代理或互联网不可达（`--strict` 会把 `2` 变为 `1`）。
 
 ## ⚠️ 限制
 
 - <img src="assets/i-windows.svg" height="20" align="absmiddle" alt="Windows"> Windows 启动器模式安装后，请打开新终端以使用更新后的用户 `PATH`。程序需要解析到已安装的 `agy.exe` 包装器，或通过其完整路径启动；直接调用原始启动器的绝对路径会绕过包装器。系统 `PATH` 可能优先于用户 `PATH`，请检查应用实际找到的 `agy`。
 - 🧬 如果 Google 更改响应格式（字段改名或改用二进制 proto），插件将停止清理；在 `addon.py` 中改一行即可修复。
 - 📌 如果 `agy` 启用证书固定（Go 客户端几乎从不这样做），此方案需要重做。
+- 🏢 `ca-bundle.pem` 包含 `certifi` 的公共根证书和本地代理 CA，而不是操作系统的信任库，因此其中没有只存在于系统中的根证书（企业 CA、企业 TLS 检查）。在 `agy` 内部，把 `SSL_CERT_FILE` 当作*唯一*信任库的客户端不会信任这类根证书，在这类网络中它们的连接将无法通过证书验证；会把 `SSL_CERT_FILE` 与其他信任库合并的客户端仍可能接受它们。
 
 ## ✅ 测试状态
 
-下方链接中的各系统原生 GitHub Actions 任务均已通过。Linux 和 macOS 在 `bc1495b` 上验证；Windows 在 `2cda8ef` 上通过，后续改动仅涉及 Windows 安装脚本、监视程序测试和 Windows CI 步骤。
+下方链接中的三平台原生 GitHub Actions 任务均已在当前代码上通过（在更新这些 README 链接前已于 [运行 48772981174](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174) 中完成完整三平台矩阵验证）。
 
 | <img src="assets/c-ubuntu.svg" height="20" align="absmiddle" alt="ubuntu-latest"> | <img src="assets/c-macos-latest.svg" height="20" align="absmiddle" alt="macos-latest"> | <img src="assets/c-windows-latest.svg" height="20" align="absmiddle" alt="windows-latest"> |
 |:---:|:---:|:---:|
-| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/43772344364/job/132990856460) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/43772344364/job/132990856534) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/43773308497/job/132993835041) |
+| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604078) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604399) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604454) |
 
-检查使用模拟 CLI，覆盖代理和 CA、事件触发的自动修复、监视程序场景和卸载。Windows 任务还验证了通过代理的 HTTPS 连接及错误 CA 被拒绝。CI 不测试真实的 `agy login` 或真实 CLI 对 Google API 的请求。Windows 运行器使用管理员权限并禁用用户账户控制（UAC），因此普通用户账户下的任务计划程序和真实 AppExecAlias 仍未验证。
+检查使用模拟 CLI，覆盖代理、`ca-bundle.pem`、`addon.py --verify-proxy --strict`（全部五项检查 A–E：`*.googleapis.com` 拦截、拒绝无关 CA、非 Google HTTPS 直通、合并信任包验证）、离线真实 TLS 回归测试、事件触发的自动修复、监视程序场景和卸载。CI 不测试真实的 `agy login` 或真实 CLI 对 Google API 的请求。Windows 运行器使用管理员权限并禁用用户账户控制（UAC），因此普通用户账户下的任务计划程序和真实 AppExecAlias 仍未验证。
 
 此前使用真实 CLI 和模型进行的 Linux 实机检查返回了 `BYPASS_OK`；这是历史结果，不是对此版本的新验证。
 

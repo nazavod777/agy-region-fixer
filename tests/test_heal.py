@@ -473,6 +473,155 @@ os.fsync = cancel_staging
         self.assertFalse(self.real.exists())
         self.assertFalse((self.bin / ".agy-region-fixer-stage").exists())
 
+    BUNDLE_CHECK = '[ -f "$CA_DIR/ca-bundle.pem" ] && [ -r "$CA_DIR/ca-bundle.pem" ] && '
+
+    def legacy_shim(self, current):
+        """The shim older versions wrote: single proxy certificate, no bundle check."""
+        self.assertIn(self.BUNDLE_CHECK, current)
+        return current.replace(self.BUNDLE_CHECK, "").replace("ca-bundle.pem", "mitmproxy-ca-cert.pem")
+
+    def render_shim(self, real, ca_dir=""):
+        result = subprocess.run(
+            [BASH, "-c", '. "$1"; render_shim "$2" "$3"', "render", str(self.common_path), str(real), ca_dir],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def run_shim(self, shim, curl_exit, environment):
+        tools = self.path / ("tools-%d" % curl_exit)
+        tools.mkdir(exist_ok=True)
+        curl = tools / "curl"
+        curl.write_text("#!/bin/sh\nexit %d\n" % curl_exit, encoding="utf-8")
+        curl.chmod(0o755)
+        result = subprocess.run(
+            [str(shim)], capture_output=True, text=True, timeout=5,
+            env=dict(environment, PATH=str(tools) + os.pathsep + os.environ.get("PATH", "")),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def test_shim_exports_the_ca_bundle_only_when_readable_and_the_proxy_is_alive(self):
+        real = self.bin / "env-agy"
+        real.write_text('#!/bin/sh\nprintf "%s|%s|%s\\n" "$SSL_CERT_FILE" "$HTTPS_PROXY" "$NO_PROXY"\n',
+                        encoding="utf-8")
+        real.chmod(0o755)
+        shim = self.bin / "env-shim"
+        text = self.render_shim(real)
+        self.assertIn(self.BUNDLE_CHECK, text)
+        self.assertIn('export SSL_CERT_FILE="$CA_DIR/ca-bundle.pem"', text)
+        self.assertNotIn("mitmproxy-ca-cert.pem", text)
+        self.assertNotIn("NO_PROXY", text)
+        shim.write_text(text, encoding="utf-8")
+        shim.chmod(0o755)
+        parent = dict(self.env, SSL_CERT_FILE="parent.pem", HTTPS_PROXY="http://parent.invalid:1",
+                      NO_PROXY="parent.example")
+        parent_view = "parent.pem|http://parent.invalid:1|parent.example"
+        self.assertEqual(self.run_shim(shim, 0, parent), parent_view, "missing bundle must fail open")
+        bundle = self.prefix / "ca" / "ca-bundle.pem"
+        bundle.mkdir(parents=True)
+        self.assertEqual(self.run_shim(shim, 0, parent), parent_view, "a directory is not a bundle")
+        bundle.rmdir()
+        bundle.write_text("synthetic bundle\n", encoding="utf-8")
+        self.assertEqual(self.run_shim(shim, 0, parent),
+                         "%s|http://127.0.0.1:8090|parent.example" % bundle)
+        self.assertEqual(self.run_shim(shim, 7, parent), parent_view, "dead proxy must fail open")
+
+    def test_heal_upgrades_a_legacy_single_certificate_shim(self):
+        self.heal("--event")
+        current = self.target.read_text(encoding="utf-8")
+        legacy = self.legacy_shim(current)
+        self.assertNotEqual(legacy, current)
+        self.target.write_text(legacy, encoding="utf-8")
+        self.assertIn("shim updated", self.heal())
+        self.assertEqual(self.target.read_text(encoding="utf-8"), current)
+        self.assertEqual(self.real.read_bytes(), self.updated)
+        self.assertEqual(self.heal(), "")
+
+    def register_wrappers(self, aliases, ca_dir):
+        rows, entries = [], []
+        for name in aliases:
+            entry = self.bin / name
+            entry.write_text("#!/bin/sh\necho launcher-%s\n" % name, encoding="utf-8")
+            entry.chmod(0o755)
+            rows.append("%s\t%s\t%s\n" % (entry, self.path / "wrappers" / name, ca_dir))
+            entries.append(entry)
+        (self.path / "wrappers").mkdir(exist_ok=True)
+        (self.prefix / "wrappers.path").write_text("".join(rows), encoding="utf-8")
+        (self.prefix / "shim.path").write_text("".join("%s\n" % entry for entry in entries), encoding="utf-8")
+        return entries
+
+    def test_snap_wrappers_sync_the_bundle_and_clean_up_on_the_last_alias(self):
+        source = self.prefix / "ca" / "ca-bundle.pem"
+        source.parent.mkdir()
+        source.write_text("synthetic public roots + proxy CA\n", encoding="utf-8")
+        snap_ca = self.path / "snap" / "antigravity" / "common" / "agy-region-fixer"
+        snap_ca.mkdir(parents=True)
+        (snap_ca / "mitmproxy-ca-cert.pem").write_text("legacy single certificate\n", encoding="utf-8")
+        first, second = self.register_wrappers(("agy", "antigravity"), snap_ca)
+        self.heal()
+        copied = snap_ca / "ca-bundle.pem"
+        self.assertEqual(copied.read_bytes(), source.read_bytes())
+        self.assertEqual(copied.stat().st_mode & 0o777, 0o644)
+        # The legacy copy is only removed by uninstall (an old sibling wrapper may use it).
+        self.assertEqual(sorted(path.name for path in snap_ca.iterdir()),
+                         ["ca-bundle.pem", "mitmproxy-ca-cert.pem"])
+        for name in ("agy", "antigravity"):
+            wrapper = (self.path / "wrappers" / name).read_text(encoding="utf-8")
+            self.assertIn("CA_DIR='%s'\n" % snap_ca, wrapper)
+            self.assertIn("ca-bundle.pem", wrapper)
+        inode = copied.stat().st_ino
+        self.assertEqual(self.heal(), "")
+        self.assertEqual(copied.stat().st_ino, inode, "an unchanged bundle was copied again")
+        source.write_text("rotated proxy CA\n", encoding="utf-8")
+        self.heal()
+        self.assertEqual(copied.read_bytes(), source.read_bytes())
+        (snap_ca / "mitmproxy-ca-cert.pem").write_text("legacy single certificate\n", encoding="utf-8")
+        self.heal("--restore-entry", first)
+        self.assertFalse((self.path / "wrappers" / "agy").exists())
+        self.assertTrue(copied.exists(), "the bundle was removed while another alias uses it")
+        self.heal("--restore-entry", second)
+        self.assertFalse(snap_ca.exists(), "the last alias left the CA directory behind")
+
+    def test_snap_legacy_wrappers_survive_a_failed_upgrade_until_uninstall(self):
+        source = self.prefix / "ca" / "ca-bundle.pem"
+        source.parent.mkdir()
+        source.write_text("synthetic public roots + proxy CA\n", encoding="utf-8")
+        snap_ca = self.path / "snap" / "antigravity" / "common" / "agy-region-fixer"
+        snap_ca.mkdir(parents=True)
+        legacy_cert = snap_ca / "mitmproxy-ca-cert.pem"
+        legacy_cert.write_text("legacy single certificate\n", encoding="utf-8")
+        entries = self.register_wrappers(("agy", "antigravity"), snap_ca)
+        wrappers = [self.path / "wrappers" / entry.name for entry in entries]
+        for entry, wrapper in zip(entries, wrappers):
+            entry.write_text('#!/bin/sh\nprintf "%s\\n" "$SSL_CERT_FILE"\n', encoding="utf-8")
+            wrapper.write_text(self.legacy_shim(self.render_shim(entry, str(snap_ca))), encoding="utf-8")
+            wrapper.chmod(0o755)
+        legacy_wrappers = [wrapper.read_bytes() for wrapper in wrappers]
+        common = self.common_path.read_text(encoding="utf-8")
+        # Only the wrapper publication fails; the bundle copy into the snap directory works.
+        self.common_path.write_text(
+            common + '\nmv() { case "$*" in *"/wrappers/"*) return 1 ;; esac; command mv "$@"; }\n',
+            encoding="utf-8")
+        process = self.start_heal()
+        stdout, stderr = process.communicate(timeout=10)
+        self.assertIn("FAILED to write the wrapper", stdout + stderr)
+        self.assertEqual(legacy_cert.read_text(encoding="utf-8"), "legacy single certificate\n")
+        self.assertEqual([wrapper.read_bytes() for wrapper in wrappers], legacy_wrappers)
+        for wrapper in wrappers:
+            self.assertEqual(self.run_shim(wrapper, 0, self.env), str(legacy_cert),
+                             "a legacy wrapper lost its certificate")
+        self.common_path.write_text(common, encoding="utf-8")
+        self.heal()
+        for wrapper in wrappers:
+            self.assertIn(self.BUNDLE_CHECK, wrapper.read_text(encoding="utf-8"))
+            self.assertEqual(self.run_shim(wrapper, 0, self.env), str(snap_ca / "ca-bundle.pem"))
+        self.assertTrue(legacy_cert.exists())
+        self.heal("--restore-entry", entries[0])
+        self.assertTrue(legacy_cert.exists(), "the legacy copy was removed while another alias uses it")
+        self.heal("--restore-entry", entries[1])
+        self.assertFalse(snap_ca.exists(), "uninstall left the bundle or the legacy certificate behind")
+
     def test_watch_targets_include_paths_and_immediate_parents_once(self):
         helper = re.search(r"^watch_targets\(\) \{\n.*?^\}", self.source, re.M | re.S)
         self.assertIsNotNone(helper)
@@ -567,6 +716,129 @@ curl() {
                     expected += ["--addon", str(self.prefix / "custom-addon.py")]
                 self.assertEqual(shlex.split(command), expected)
                 self.assertEqual(plist["ProgramArguments"], expected)
+
+
+@unittest.skipUnless(os.name == "posix" and BASH, "Unix Bash is unavailable")
+class UnixProxySelfCheckTests(unittest.TestCase):
+    BUDGET = 2
+    # Process start-up and signal delivery on a busy CI runner; the old TERM grace alone was 1 s.
+    SLACK = 0.5
+
+    @classmethod
+    def setUpClass(cls):
+        source = (ROOT / "install.sh").read_text(encoding="utf-8")
+        helpers = []
+        for name in ("run_with_timeout", "deadline_after", "time_left", "proxy_listening", "proxy_self_check"):
+            match = re.search(r"^" + name + r"\(\) \{(?: [^\n]*\}$|\n.*?^\})", source, re.M | re.S)
+            if match is None:
+                raise AssertionError("Installer helper is missing: " + name)
+            helpers.append(match[0])
+        cls.helpers = "\n".join(helpers)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="agy-self-check-test-")
+        self.addCleanup(self.directory.cleanup)
+        self.prefix = Path(self.directory.name)
+        self.calls = self.prefix / "calls.log"
+
+    def slow_supervisor_python(self, delay):
+        # Delay only the run_with_timeout supervisor (the inline script that opens the
+        # private session), as a loaded machine would; other Python starts stay fast.
+        wrapper = self.prefix / "slow-supervisor-python"
+        wrapper.write_text("#!/bin/sh\n"
+                           f'case "$3" in *start_new_session*) sleep {delay} ;; esac\n'
+                           f'exec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+        return str(wrapper)
+
+    def stepped_wall_clock_python(self, step_back_seconds):
+        # Simulate an NTP wall-clock jump backward inside the supervisor and time_left
+        # checks while leaving the OS monotonic clock untouched.
+        wrapper = self.prefix / "stepped-clock-python"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f'if [ "${{1:-}}" = "-I" ] && [ "${{2:-}}" = "-c" ]; then\n'
+            f'  case "$3" in\n'
+            f'    *start_new_session*|*"left = min("*) code="$3"; shift 3\n'
+            f'      exec {shlex.quote(sys.executable)} -I -c "import time as _t; _real_time = _t.time; _t.time = lambda: _real_time() - {step_back_seconds}\n$code" "$@"\n'
+            f'      ;;\n'
+            f'  esac\n'
+            f'fi\n'
+            f'exec {shlex.quote(sys.executable)} "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        return str(wrapper)
+
+    def run_self_check(self, verifier_body, budget=BUDGET, pybin=sys.executable):
+        # The stub verifier records its PID and arguments, then runs the given body.
+        (self.prefix / "addon.py").write_text(
+            "import os, sys, time\n"
+            f"with open({str(self.calls)!r}, 'a') as log: log.write(f'verifier {{os.getpid()}} {{sys.argv[1:]}}\\n')\n"
+            + verifier_body + "\n", encoding="utf-8")
+        script = ("set -euo pipefail\n" + self.helpers + "\n"
+                  # The listener never answers; each probe is recorded with its time limit.
+                  + 'curl() { printf "curl %s\\n" "$*" >> "$CALLS"; return 7; }\n'
+                  + f"VERIFY_BUDGET={budget}\nproxy_self_check\n"
+                  + 'printf "%s %s\\n" "$VERIFY_EXIT" "$VERIFY_ELAPSED"\n')
+        env = dict(os.environ, PYBIN=pybin, PREFIX=str(self.prefix), PORT="8090",
+                   CA_DIR=str(self.prefix / "ca"), CALLS=str(self.calls))
+        for name in ("BASH_ENV", "ENV"):
+            env.pop(name, None)
+        started = time.monotonic()
+        result = subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True, timeout=15)
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls.read_text(encoding="utf-8").splitlines() if self.calls.exists() else []
+        return result.stdout.split(), elapsed, calls
+
+    def assert_process_gone(self, call):
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(call.split()[1]), 0)
+
+    def test_a_slow_verifier_is_stopped_at_the_deadline(self):
+        (status, _), elapsed, calls = self.run_self_check("time.sleep(30)")
+        self.assertEqual(status, "124")
+        self.assertLess(elapsed, self.BUDGET + self.SLACK)
+        self.assertEqual(len(calls), 1, calls)
+        # The verifier's own budget ends before the supervisor's TERM, inside the deadline.
+        total = float(re.search(r"'--total-timeout', '([\d.]+)'", calls[0])[1])
+        self.assertTrue(0 < total < self.BUDGET, calls)
+        self.assert_process_gone(calls[0])
+
+    def test_a_term_ignoring_verifier_is_killed_at_the_deadline(self):
+        (status, _), elapsed, calls = self.run_self_check(
+            "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(30)", budget=1)
+        self.assertEqual(status, "124")
+        # The TERM-to-KILL grace is reserved inside the budget, not added after it.
+        self.assertLess(elapsed, 1 + self.SLACK)
+        self.assertEqual(len(calls), 1, calls)
+        self.assert_process_gone(calls[0])
+
+    def test_a_late_supervisor_does_not_start_the_verifier(self):
+        (status, _), elapsed, calls = self.run_self_check(
+            "sys.exit(0)", budget=1, pybin=self.slow_supervisor_python(1.2))
+        self.assertEqual(status, "124")
+        self.assertEqual(calls, [])
+        self.assertLess(elapsed, 1.2 + self.SLACK)
+
+    def test_a_backward_clock_step_does_not_extend_the_deadline(self):
+        (status, _), elapsed, calls = self.run_self_check(
+            "time.sleep(1.2); sys.exit(0)", budget=0.5, pybin=self.stepped_wall_clock_python(10.0))
+        self.assertEqual(status, "124")
+        self.assertLess(elapsed, 0.5 + self.SLACK)
+        self.assertEqual(len(calls), 1, calls)
+        self.assert_process_gone(calls[0])
+
+    def test_retries_stay_within_the_budget(self):
+        (status, _), elapsed, calls = self.run_self_check("sys.exit(2)")
+        self.assertEqual(status, "2")
+        self.assertLess(elapsed, self.BUDGET + self.SLACK)
+        self.assertGreaterEqual(sum(call.startswith("verifier") for call in calls), 2, calls)
+        limits = [float(value) for call in calls
+                  for value in re.findall(r"(?:--max-time|'--total-timeout',) '?([\d.]+)", call)]
+        self.assertTrue(limits, calls)
+        self.assertTrue(all(0 < limit <= self.BUDGET for limit in limits), calls)
 
 
 if __name__ == "__main__":

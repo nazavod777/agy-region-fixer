@@ -95,25 +95,26 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           $prefix = "$env:USERPROFILE\.agy-region-fixer"
-          $ca = Join-Path $prefix 'ca\mitmproxy-ca-cert.pem'
-          if (-not (Test-Path -LiteralPath $ca)) { throw 'The proxy CA is missing' }
-          & curl.exe -sS --ssl-revoke-best-effort --max-time 15 --cacert $ca -x http://127.0.0.1:8090 -o NUL https://www.google.com/
-          $proxyExit = $LASTEXITCODE
+          foreach ($name in @('mitmproxy-ca-cert.pem', 'ca-bundle.pem')) {
+            $file = Join-Path $prefix "ca\$name"
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length -eq 0) { throw "$name is missing or empty" }
+          }
+          # Checks A-E: googleapis intercepted and trusted only via the proxy CA, an unrelated
+          # CA rejected, www.google.com passed through (proxy CA alone rejects it), and
+          # ca-bundle.pem trusting both. Each probe trusts exactly one file (no Schannel).
+          & "$prefix\venv\Scripts\python.exe" -I "$prefix\addon.py" --verify-proxy --port 8090 --confdir "$prefix\ca" --strict
+          $verifyExit = $LASTEXITCODE
           $log = Join-Path $prefix 'mitm-stdout.log'
           if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 60 }
-          if ($proxyExit -ne 0) { throw "HTTPS proxy verification failed with exit $proxyExit" }
-          # A different, valid CA must still be rejected. Best-effort revocation
-          # must not turn into disabled certificate-chain verification.
-          $untrusted = Join-Path ([IO.Path]::GetTempPath()) ('agy-untrusted-ca-' + [guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Path $untrusted -ErrorAction Stop | Out-Null
-          try {
-            & "$prefix\venv\Scripts\python.exe" -I -c 'import sys;from mitmproxy.certs import CertStore;CertStore.from_store(sys.argv[1],sys.argv[2],2048)' $untrusted alternate
-            if ($LASTEXITCODE -ne 0) { throw 'The unrelated CA fixture could not be generated' }
-            $wrongCa = Join-Path $untrusted 'alternate-ca-cert.pem'
-            & curl.exe -sS --ssl-revoke-best-effort --max-time 15 --cacert $wrongCa -x http://127.0.0.1:8090 -o NUL https://www.google.com/
-            if ($LASTEXITCODE -ne 60) { throw "An unrelated CA did not produce certificate error 60 (got $LASTEXITCODE)" }
-          } finally { Remove-Item -LiteralPath $untrusted -Recurse -Force -ErrorAction Stop }
-          Write-Host 'WINDOWS MITM + CERTIFICATE TRUST OK'
+          if ($verifyExit -ne 0) { throw "Proxy interception/passthrough verification failed with exit $verifyExit" }
+          $state = Get-Content -LiteralPath "$prefix\shim-state.json" -Raw | ConvertFrom-Json
+          $config = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $state.shimPath) 'agy-launcher.json') -Raw | ConvertFrom-Json
+          foreach ($certificate in @($config.certificate, $state.recoveryConfig.certificate)) {
+            if (-not "$certificate".EndsWith('ca\ca-bundle.pem', [StringComparison]::OrdinalIgnoreCase)) {
+              throw "The launcher does not use ca-bundle.pem: $certificate"
+            }
+          }
+          Write-Host 'WINDOWS MITM + PASSTHROUGH + CERTIFICATE TRUST OK'
           exit 0
 
       - name: Verify native Windows event watcher
@@ -143,11 +144,17 @@ jobs:
         run: |
           set -e
           PREFIX="/opt/agy-region-fixer"; [[ "$(uname -s)" == "Darwin" ]] && PREFIX="$HOME/.agy-region-fixer"
-          test -f "$PREFIX/ca/mitmproxy-ca-cert.pem"
+          test -s "$PREFIX/ca/mitmproxy-ca-cert.pem"
+          test -s "$PREFIX/ca/ca-bundle.pem"
           curl -s --noproxy '*' -o /dev/null --max-time 5 http://127.0.0.1:8090/ || true
-          curl -s --max-time 15 --cacert "$PREFIX/ca/mitmproxy-ca-cert.pem" \
-            -x http://127.0.0.1:8090 -o /dev/null https://www.google.com/
-          echo "MITM OK"
+          # Checks A-E: googleapis intercepted and trusted only via the proxy CA, an unrelated
+          # CA rejected, www.google.com passed through (proxy CA alone rejects it), and
+          # ca-bundle.pem trusting both. Each probe trusts exactly one file.
+          "$PREFIX/venv/bin/python" -I "$PREFIX/addon.py" --verify-proxy --port 8090 --confdir "$PREFIX/ca" --strict
+          AGY="$HOME/.local/bin/agy"
+          grep -qF 'export SSL_CERT_FILE="$CA_DIR/ca-bundle.pem"' "$AGY" || { echo "FAIL: the shim does not use ca-bundle.pem"; exit 1; }
+          if grep -q 'mitmproxy-ca-cert.pem' "$AGY"; then echo "FAIL: the shim still exports the single proxy certificate"; exit 1; fi
+          echo "MITM + PASSTHROUGH OK"
 
       - name: Verify shim and heal (unix)
         if: runner.os != 'Windows'
@@ -322,6 +329,7 @@ jobs:
           grep -q 'ineligibleTiers' /opt/agy-pipe-test/addon.py
           if grep -qE '@@LOG@@|@@VERBOSE_FLAG@@' /opt/agy-pipe-test/addon.py; then echo "FAIL: placeholders were not substituted"; exit 1; fi
           test -f /opt/agy-pipe-test/ca/mitmproxy-ca-cert.pem
+          test -s /opt/agy-pipe-test/ca/ca-bundle.pem
           sudo bash /opt/agy-pipe-test/uninstall.sh
           test ! -d /opt/agy-pipe-test
           out="$("$HOME/.local/bin/agy" hi)"

@@ -17,7 +17,7 @@
 
 > **Antigravity CLI region-block bypass** — one installer for <img src="assets/c-linux.svg" height="20" align="absmiddle" alt="Linux">, <img src="assets/c-macos.svg" height="20" align="absmiddle" alt="macOS"> and <img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows"> that survives CLI updates.
 
-Google restricts access by the account's country. A local MITM proxy strips `ineligibleTiers` from the `loadCodeAssist` response — the CLI sees only `allowedTiers` and lets you in. Requests to Google are **not modified**, the `agy` binary is **not patched**.
+Google restricts access by the account's country. A local MITM proxy strips `ineligibleTiers` from the `loadCodeAssist` response — the CLI sees only `allowedTiers` and lets you in. Requests to Google are **not modified**, the `agy` binary is **not patched**. Only `*.googleapis.com` is intercepted: every other HTTPS connection passes through the proxy **untouched**.
 
 > [!WARNING]
 > Bypassing a regional restriction violates Google's ToS. Use at your own risk, only with your own account and subscription.
@@ -30,6 +30,7 @@ Google restricts access by the account's country. A local MITM proxy strips `ine
 | ⚡ **Event-triggered self-healing** | file-system events trigger repair; a five-minute fallback remains enabled |
 | 🛡️ **Guarded repair** | on Linux it drops privileges for user-writable targets; readiness checks and a lock reduce update races |
 | 🔒 **Localhost only** | the proxy listens on `127.0.0.1`; only `*.googleapis.com` responses are cleaned |
+| 🎯 **Targeted interception** | TLS is decrypted only for `*.googleapis.com`; all other HTTPS is forwarded byte-for-byte, so the TLS fingerprints of tools started by `agy` stay intact |
 | 🧪 **Cross-platform CI** | lifecycle workflow for Linux / macOS / Windows: install → update → heal → uninstall |
 | 🧹 **Clean uninstall** | `uninstall` puts the binary back and removes everything else |
 
@@ -90,7 +91,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (irm https://raw.git
 - <img src="assets/c-curl.svg" height="20" align="absmiddle" alt="curl">, and an installed, logged-in Antigravity CLI
 - 📦 **Any way of installing `agy`** — the installer finds it the way your own shell does (`sudo` hides `~/.local/bin`, `/snap/bin`, nvm, bun, cargo…):
   - <img src="assets/c-npm.svg" height="20" align="absmiddle" alt="npm"> <img src="assets/c-nodejs.svg" height="20" align="absmiddle" alt="Node.js"> <img src="assets/c-bun.svg" height="20" align="absmiddle" alt="Bun"> <img src="assets/c-homebrew.svg" height="20" align="absmiddle" alt="Homebrew"> <img src="assets/c-cargo.svg" height="20" align="absmiddle" alt="Cargo"> a plain binary, an npm/brew/cargo link, a root-owned `/usr/local/bin/agy` → the binary is moved to `agy.real` and replaced by the shim;
-  - <img src="assets/c-snap.svg" height="20" align="absmiddle" alt="Snap"> <img src="assets/c-nix.svg" height="20" align="absmiddle" alt="Nix"> **snap, Nix** (a launcher that must not be touched) → the launcher stays as is, and a wrapper is placed earlier in your `PATH` (`~/.local/bin`). For a snap the CA certificate is copied into `~/snap/<name>/common/agy-region-fixer`, where the confined app can read it.
+  - <img src="assets/c-snap.svg" height="20" align="absmiddle" alt="Snap"> <img src="assets/c-nix.svg" height="20" align="absmiddle" alt="Nix"> **snap, Nix** (a launcher that must not be touched) → the launcher stays as is, and a wrapper is placed earlier in your `PATH` (`~/.local/bin`). For a snap the CA bundle (`ca-bundle.pem`) is copied into `~/snap/<name>/common/agy-region-fixer`, where the confined app can read it.
 - <img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows"> **One Windows installer for all supported formats:** `install.ps1` detects a plain EXE, npm `.cmd`/`.ps1`, a WindowsApps alias or a Scoop shim. It builds a real `agy.exe` wrapper using the .NET Framework compiler included with Windows. Plain binaries are saved as `agy.real.exe`; managed launchers keep their names and files, with the wrapper in `%USERPROFILE%\.agy-region-fixer\bin`. Old `agy.cmd` installations are migrated automatically.
 - <img src="assets/c-linux.svg" height="20" align="absmiddle" alt="Linux"> systemd plus `runuser` or `setpriv` (both ship in `util-linux`)
 
@@ -99,15 +100,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (irm https://raw.git
 ```mermaid
 flowchart LR
     U([👤 agy]) --> S{{"🪄 shim"}}
-    S -- "proxy alive" --> E["🔐 SSL_CERT_FILE + HTTPS_PROXY"]
+    S -- "proxy alive" --> E["🔐 SSL_CERT_FILE=ca-bundle.pem<br/>+ HTTPS_PROXY"]
     S -- "proxy not answering" --> R
     E --> R["📦 agy.real"]
     R --> P["🛰️ mitmproxy 127.0.0.1:PORT<br/>+ addon.py"]
-    P -- "ineligibleTiers → []" --> G[("☁️ *.googleapis.com")]
+    P -- "MITM: ineligibleTiers → []" --> G[("☁️ *.googleapis.com")]
+    P -- "TLS passthrough, untouched" --> O[("🌐 other HTTPS hosts")]
 ```
 
-- `agy` → shim → if the proxy is alive, sets `SSL_CERT_FILE` (local CA) and `HTTPS_PROXY=127.0.0.1:PORT` → the real binary `agy.real`
-- if the proxy is down the shim just calls `agy` without it: you get the old eligibility error, but nothing breaks
+- `agy` → shim → if the proxy is alive and `ca-bundle.pem` is readable, sets `SSL_CERT_FILE=ca-bundle.pem` and `HTTPS_PROXY=127.0.0.1:PORT` → the real binary `agy.real`; `NO_PROXY` is left as is
+- the proxy decrypts TLS only when both the `CONNECT` host and the TLS SNI name the same `*.googleapis.com` host; every other tunnel gets the client's original bytes, and the remote server's own certificate reaches the client
+- `ca-bundle.pem` = public roots from `certifi` + the local proxy CA (never its private key). Many clients treat `SSL_CERT_FILE` as their *whole* trust store, so the bundle lets them verify both Google API hosts (local CA) and passed-through sites (public roots). The proxy rebuilds it on every start; `mitmproxy-ca-cert.pem` stays as it is
+- if the proxy is down or the bundle is missing, the shim just calls `agy` without them: you get the old eligibility error, but nothing breaks
 - by default the log holds only cleaning facts (`CLEANED …`)
 
 ## 🩹 Self-healing after CLI updates
@@ -180,23 +184,32 @@ Removes the proxy, tasks and shim; the `agy` binary goes back in place — even 
 
 🔬 In verbose mode the addon also logs the **shape** of every JSON answer from Google (`SHAPE <method> <url> <status> -> {field: type}`): field names and types only, never values (except enumerations such as `reasonCode` and `tierId`). If the warning stays after installing, this is what shows whether the API changed — attach the `SHAPE` lines to an issue.
 
-The proxy runs `addon.py` directly with the venv's Python (`python -I addon.py --port PORT --confdir CA_DIR`), registering the filtering hooks once. It does not use mitmdump's script autoreloader or poll the addon file every second. Changes to `addon.py` take effect after a proxy restart; rerunning the installer restores the files and restarts it. A custom `AGY_ADDON_URL` can still provide a hook-only mitmproxy addon: it is saved as `custom-addon.py` and loaded once by the standard bootstrap through `--addon`. Changes to that file also require a proxy restart. Use the uninstall script to remove the installation.
+The proxy runs `addon.py` directly with the venv's Python (`python -I addon.py --port PORT --confdir CA_DIR`), registering the filtering hooks once. It does not use mitmdump's script autoreloader or poll the addon file every second. Changes to `addon.py` take effect after a proxy restart; rerunning the installer restores the files and restarts it. A custom `AGY_ADDON_URL` can still provide a hook-only mitmproxy addon: it is saved as `custom-addon.py` and loaded once by the standard bootstrap through `--addon`; the `*.googleapis.com`-only interception and `ca-bundle.pem` stay active. Other HTTPS contents stay encrypted (a raw TCP passthrough), so its HTTP request/response hooks only receive decrypted `*.googleapis.com` HTTPS traffic; connection metadata such as `CONNECT` host names is still visible to its connection-level hooks. A custom addon runs as trusted Python code inside the proxy process — it is not sandboxed. Changes to that file also require a proxy restart. Use the uninstall script to remove the installation.
+
+🧪 **Self-check:** the installer runs it automatically; repeat it any time (Windows: `%USERPROFILE%\.agy-region-fixer\venv\Scripts\python.exe`, macOS: `~/.agy-region-fixer`):
+
+```bash
+/opt/agy-region-fixer/venv/bin/python -I /opt/agy-region-fixer/addon.py --verify-proxy --port "$(cat /opt/agy-region-fixer/port)" --confdir /opt/agy-region-fixer/ca
+```
+
+It opens its own `CONNECT` tunnels and trusts exactly one file per check (no curl, OS store or `NO_PROXY` involved): **A** `www.googleapis.com` is intercepted and trusted via `mitmproxy-ca-cert.pem`; **B** an unrelated CA is rejected for it; **C** `www.google.com` is rejected by `mitmproxy-ca-cert.pem` alone (proof of passthrough); **D** `www.google.com` and **E** `www.googleapis.com` are trusted via `ca-bundle.pem`. Exit `0` — all good, `1` — the interception policy is wrong, `2` — the proxy or the internet is unreachable (`--strict` turns `2` into `1`).
 
 ## ⚠️ Limitations
 
 - <img src="assets/i-windows.svg" height="20" align="absmiddle" alt="Windows"> For launcher-based Windows installations, open a new terminal after installation to pick up the updated user `PATH`. Programs must resolve the installed `agy.exe` wrapper or launch its full path; an absolute call to the original managed launcher bypasses it. A system `PATH` entry can take precedence over the user `PATH`; check which `agy` your application resolves.
 - 🧬 If Google changes the response format (renames the field or moves to binary proto) the addon stops cleaning; fixed with a one-line change in `addon.py`.
 - 📌 If `agy` starts certificate pinning (Go clients almost never do) this approach would need rework.
+- 🏢 `ca-bundle.pem` holds `certifi`'s public roots plus the local proxy CA — not your OS trust store, so roots that exist only in the OS store (an enterprise CA, corporate TLS inspection) are not in it. Inside `agy`, clients that treat `SSL_CERT_FILE` as their *only* trust store will not trust such roots, and on these networks their connections fail certificate checks; clients that merge `SSL_CERT_FILE` with other trust stores may still accept them.
 
 ## ✅ Test status
 
-The native GitHub Actions jobs linked below passed. Linux and macOS were tested at `bc1495b`; Windows passed at `2cda8ef`, after changes limited to the Windows installer, watcher tests and Windows CI step.
+The native GitHub Actions jobs linked below all passed on the current code (verified across all three OSes in [run 48772981174](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174) before updating these README links).
 
 | <img src="assets/c-ubuntu.svg" height="20" align="absmiddle" alt="ubuntu-latest"> | <img src="assets/c-macos-latest.svg" height="20" align="absmiddle" alt="macos-latest"> | <img src="assets/c-windows-latest.svg" height="20" align="absmiddle" alt="windows-latest"> |
 |:---:|:---:|:---:|
-| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/43772344364/job/132990856460) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/43772344364/job/132990856534) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/43773308497/job/132993835041) |
+| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604078) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604399) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604454) |
 
-The checks use a synthetic CLI and cover the proxy and CA, event-triggered automatic repair, watcher scenarios and uninstall. The Windows job also verified HTTPS through the proxy and rejection of an incorrect CA. CI does not test real `agy login` or real CLI requests to Google's API. Windows runs with administrator privileges and UAC disabled, so Task Scheduler under a standard user account and a real AppExecAlias remain unverified.
+The checks use a synthetic CLI and cover the proxy, `ca-bundle.pem`, `addon.py --verify-proxy --strict` (all five checks A–E: `*.googleapis.com` interception, wrong-CA rejection, non-Google TLS passthrough, and combined bundle trust), offline real-TLS regressions, event-triggered automatic repair, watcher scenarios, and uninstall. CI does not test real `agy login` or real CLI requests to Google's API. Windows runs with administrator privileges and UAC disabled, so Task Scheduler under a standard user account and a real AppExecAlias remain unverified.
 
 The earlier live Linux check with the real CLI and model returned `BYPASS_OK`; it is a historical result, not a new check of this revision.
 

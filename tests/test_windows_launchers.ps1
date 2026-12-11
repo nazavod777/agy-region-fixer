@@ -274,6 +274,80 @@ class LauncherFixture {
   $compile = Invoke-OwnedProcess -FilePath $compiler -Arguments @("/nologo", "/target:exe", "/reference:System.Web.Extensions.dll", "/out:$fixturePath", $fixtureSourcePath) -WorkingDirectory $scratch -TimeoutMilliseconds 30000
   Assert-Equal $compile.ExitCode 0 ("Fixture compilation failed: " + $compile.Stdout + $compile.Stderr)
 
+  # Installer self-check: one shared Stopwatch budget bounds the start, the wait, the
+  # kill and the output collection of the verifier (a compiled stand-in for python.exe).
+  # A child scope keeps the installer's $PREFIX/$PORT/$CA_DIR away from this script's own.
+  & {
+    foreach ($name in @("Get-BudgetLeftMs", "Write-ProcessOutput", "Invoke-ProxySelfCheck")) {
+      $definitions = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true))
+      Assert-Equal $definitions.Count 1 "Expected one installer $name helper"
+      . ([scriptblock]::Create($definitions[0].Extent.Text))
+    }
+    foreach ($name in @("verifyTimeoutExit", "verifyCleanupMs", "verifyOutputWaitMs")) {
+      $assignments = @($ast.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+          $node.Left -is [Management.Automation.Language.VariableExpressionAst] -and
+          $node.Left.VariablePath.UserPath -eq $name
+      }, $true))
+      Assert-Equal $assignments.Count 1 "Expected one installer $name setting"
+      . ([scriptblock]::Create($assignments[0].Extent.Text))
+    }
+    $PREFIX = Join-Path $scratch "self-check"
+    $PORT = 1
+    $CA_DIR = Join-Path $PREFIX "ca"
+    $verifierDirectory = Join-Path $PREFIX "venv\Scripts"
+    [void][IO.Directory]::CreateDirectory($verifierDirectory)
+    $verifierSourcePath = Join-Path $PREFIX "verifier.cs"
+    Write-Utf8 $verifierSourcePath @'
+using System;
+using System.IO;
+using System.Threading;
+class VerifierFixture {
+    static int Main() {
+        File.AppendAllText(Environment.GetEnvironmentVariable("AGY_TEST_VERIFIER_LOG"),
+            System.Diagnostics.Process.GetCurrentProcess().Id + " " + Environment.CommandLine + Environment.NewLine);
+        Console.Out.WriteLine("verifier-stdout");
+        Thread.Sleep(Int32.Parse(Environment.GetEnvironmentVariable("AGY_TEST_VERIFIER_SLEEP_MS")));
+        return Int32.Parse(Environment.GetEnvironmentVariable("AGY_TEST_VERIFIER_EXIT"));
+    }
+}
+'@
+    $verifierCompile = Invoke-OwnedProcess -FilePath $compiler -Arguments @("/nologo", "/target:exe", ("/out:" + (Join-Path $verifierDirectory "python.exe")), $verifierSourcePath) -WorkingDirectory $scratch -TimeoutMilliseconds 30000
+    Assert-Equal $verifierCompile.ExitCode 0 ("Verifier fixture compilation failed: " + $verifierCompile.Stdout + $verifierCompile.Stderr)
+    $verifierLog = Join-Path $PREFIX "verifier.log"
+    $env:AGY_TEST_VERIFIER_LOG = $verifierLog
+    try {
+      $env:AGY_TEST_VERIFIER_SLEEP_MS = "0"
+      $env:AGY_TEST_VERIFIER_EXIT = "2"
+      $spentClock = [Diagnostics.Stopwatch]::StartNew()
+      Assert-Equal (Invoke-ProxySelfCheck $spentClock 0) $verifyTimeoutExit "A spent budget did not report a timeout"
+      Assert-True (-not [IO.File]::Exists($verifierLog)) "A spent budget still started the verifier"
+
+      $clock = [Diagnostics.Stopwatch]::StartNew()
+      Assert-Equal (Invoke-ProxySelfCheck $clock 20000) 2 "The verifier status was not returned"
+      $entry = @([IO.File]::ReadAllLines($verifierLog))[0]
+      $totalText = [regex]::Match($entry, '--total-timeout (\S+)').Groups[1].Value
+      $total = [double]::Parse($totalText, [Globalization.CultureInfo]::InvariantCulture)
+      Assert-True ($total -gt 0 -and $total -lt 20) "The verifier budget is outside the shared budget: $entry"
+      [IO.File]::Delete($verifierLog)
+
+      $budgetMs = 3000
+      $env:AGY_TEST_VERIFIER_SLEEP_MS = "30000"
+      $clock = [Diagnostics.Stopwatch]::StartNew()
+      Assert-Equal (Invoke-ProxySelfCheck $clock $budgetMs) $verifyTimeoutExit "A hung verifier did not time out"
+      $elapsedMs = $clock.ElapsedMilliseconds
+      # Process start and kill overhead on a busy runner; the old fixed waits added seconds.
+      Assert-True ($elapsedMs -lt $budgetMs + 750) "A hung verifier overran the $budgetMs ms budget: $elapsedMs ms"
+      $verifierId = [int](@([IO.File]::ReadAllLines($verifierLog))[0].Split(' ')[0])
+      Assert-True ($null -eq (Get-Process -Id $verifierId -ErrorAction SilentlyContinue)) "A hung verifier was left running"
+    } finally {
+      foreach ($name in @("AGY_TEST_VERIFIER_LOG", "AGY_TEST_VERIFIER_SLEEP_MS", "AGY_TEST_VERIFIER_EXIT")) {
+        [Environment]::SetEnvironmentVariable($name, $null, "Process")
+      }
+    }
+  }
+
   $arguments = @("", "two words", "Unicode Ж 中", "trailing\", 'embedded"quote', "%PATH%", "bang!value", "amp&value", "pipe|value", "caret^value", "(parentheses)", 'before" & echo INJECTED>agy-injected-sentinel.txt & rem "after')
   $control = Invoke-Fixture $fixturePath $arguments "input payload`r`n"
   Assert-ProxyEnvironment $control 1 $false
@@ -439,6 +513,47 @@ public static class AgyReadinessMutator {
   [IO.File]::Copy((Join-Path $plain.Prefix "agy.exe.tpl"), $plainExe, $true)
   Remove-AgyWindowsShim -Prefix $plain.Prefix | Out-Null
   Assert-Equal (Get-Digest $plainExe) $updateDigest "Uninstall failed to restore the latest CLI"
+
+  # A same-port reinstall moves an older single-certificate installation to
+  # ca-bundle.pem in both the launcher config and the trusted recovery metadata.
+  $bundleScenario = New-Scenario "ca-bundle-migration"
+  Copy-PaddedFixture (Join-Path $bundleScenario.Bin "agy.exe")
+  $caDirectory = Join-Path $bundleScenario.Directory "ca"
+  New-Item -ItemType Directory -Path $caDirectory | Out-Null
+  $legacyCertificate = Join-Path $caDirectory "mitmproxy-ca-cert.pem"
+  $bundleCertificate = Join-Path $caDirectory "ca-bundle.pem"
+  Write-Utf8 $legacyCertificate "synthetic legacy proxy certificate"
+  Write-Utf8 $bundleCertificate "synthetic public roots and proxy certificate"
+  $bundleListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+  $bundleListener.Start(32)
+  try {
+    $bundlePort = ([Net.IPEndPoint]$bundleListener.LocalEndpoint).Port
+    Install-AgyWindowsShim -Prefix $bundleScenario.Prefix -Port $bundlePort -Certificate $legacyCertificate -SourcePath $launcherSourcePath | Out-Null
+    $state = Read-State $bundleScenario.Prefix
+    $bundleConfigPath = Join-Path (Split-Path $state.shimPath -Parent) "agy-launcher.json"
+    Assert-Equal ([IO.File]::ReadAllText($bundleConfigPath) | ConvertFrom-Json).certificate $legacyCertificate "Legacy certificate fixture was not installed"
+    Install-AgyWindowsShim -Prefix $bundleScenario.Prefix -Port $bundlePort -Certificate $bundleCertificate -SourcePath $launcherSourcePath | Out-Null
+    $state = Read-State $bundleScenario.Prefix
+    $bundleConfig = [IO.File]::ReadAllText($bundleConfigPath) | ConvertFrom-Json
+    Assert-Equal $bundleConfig.certificate $bundleCertificate "Same-port reinstall kept the legacy certificate in agy-launcher.json"
+    Assert-Equal $bundleConfig.port $bundlePort "Same-port reinstall changed the launcher port"
+    Assert-Equal $state.recoveryConfig.certificate $bundleCertificate "Same-port reinstall kept the legacy certificate in shim-state.json"
+    $record = Invoke-Fixture $state.shimPath @("bundle")
+    Assert-Equal $record.environment.SSL_CERT_FILE $bundleCertificate "Launcher did not export ca-bundle.pem"
+    Assert-Equal $record.environment.HTTPS_PROXY "http://127.0.0.1:$bundlePort" "Launcher did not export the live proxy"
+    # The bundle path survives losing the launcher config: heal uses the recovery metadata.
+    [IO.File]::Delete($bundleConfigPath)
+    Assert-Equal (Repair-AgyWindowsShim -Prefix $bundleScenario.Prefix -Watcher) "Repaired" "Missing bundle config was not recovered"
+    Assert-Equal ([IO.File]::ReadAllText($bundleConfigPath) | ConvertFrom-Json).certificate $bundleCertificate "Recovered config lost ca-bundle.pem"
+    # A missing bundle fails open even with a live proxy: the parent trust store and proxy stay.
+    [IO.File]::Delete($bundleCertificate)
+    $record = Invoke-Fixture $state.shimPath @("missing bundle")
+    Assert-Equal $record.environment.HTTPS_PROXY $script:parentProxy "Missing bundle replaced the parent proxy"
+    Assert-Equal $record.environment.SSL_CERT_FILE $script:parentCertificate "Missing bundle replaced the parent certificate"
+    Assert-Equal $record.environment.NODE_EXTRA_CA_CERTS "parent-node-ca" "Missing bundle changed unrelated environment"
+    Write-Utf8 $bundleCertificate "synthetic public roots and proxy certificate"
+    Remove-AgyWindowsShim -Prefix $bundleScenario.Prefix | Out-Null
+  } finally { $bundleListener.Stop() }
 
   # Upgrade an earlier CMD installation without leaving a competing agy.cmd.
   $legacy = New-Scenario "legacy-cmd"
