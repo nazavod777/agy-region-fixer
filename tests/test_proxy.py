@@ -16,6 +16,15 @@ from unittest import mock
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
+from h2.config import H2Configuration
+from h2.connection import H2Connection
+from h2.events import (
+    ConnectionTerminated,
+    DataReceived,
+    RequestReceived,
+    ResponseReceived,
+    StreamEnded,
+)
 from mitmproxy import http
 from mitmproxy.addons import script
 from mitmproxy.certs import CertStore
@@ -317,10 +326,12 @@ class RealTlsProxyTests(unittest.IsolatedAsyncioTestCase):
         self.servers.append(server)
         return server.sockets[0].getsockname()[1]
 
-    async def start_origin(self, leaf):
+    async def start_origin(self, leaf, handler=None, alpn_protocols=None):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(leaf.cert, leaf.key)
-        return await self.start_server(self.serve_origin, context)
+        if alpn_protocols is not None:
+            context.set_alpn_protocols(alpn_protocols)
+        return await self.start_server(handler or self.serve_origin, context)
 
     @staticmethod
     async def serve_origin(reader, writer):
@@ -612,6 +623,361 @@ class RealTlsProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([result.status for result in report.results], ["NETWORK"] * 5, lines)
         self.assertIn("not attempted", report.results[-1].detail)
         self.assertEqual(report.exit_code(strict=False), 2)
+
+    def _client_ssl_context(self, cafile, alpn_protocols=None):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=str(cafile))
+        if alpn_protocols is not None:
+            context.set_alpn_protocols(alpn_protocols)
+        return context
+
+    async def _open_tls_tunnel(self, port, host, cafile, alpn_protocols=None):
+        reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), IO_TIMEOUT)
+        try:
+            authority = "%s:443" % host
+            writer.write(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (authority, authority)).encode("ascii"))
+            await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), IO_TIMEOUT)
+            self.assertIn(b"200", head.split(b"\r\n", 1)[0])
+            await asyncio.wait_for(
+                writer.start_tls(self._client_ssl_context(cafile, alpn_protocols), server_hostname=host),
+                IO_TIMEOUT,
+            )
+            return reader, writer
+        except BaseException:
+            writer.close()
+            await writer.wait_closed()
+            raise
+
+    @staticmethod
+    async def _read_http_request(reader):
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), IO_TIMEOUT)
+        lines = head.decode("latin-1").split("\r\n")
+        content_length = 0
+        for line in lines[1:]:
+            if line.lower().startswith("content-length:"):
+                content_length = int(line.split(":", 1)[1].strip())
+        if content_length:
+            await asyncio.wait_for(reader.readexactly(content_length), IO_TIMEOUT)
+        return lines[0]
+
+    def _make_chunked_streaming_handler(self, content_type, chunk1, chunk2, release_chunk2, chunk2_sent):
+        async def handler(reader, writer):
+            request_line = await self._read_http_request(reader)
+            if request_line.startswith("GET /v1internal:loadCodeAssist"):
+                body = json.dumps(ORIGIN_PAYLOAD).encode()
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             b"Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body))
+                await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+                return
+            writer.write((
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: %s\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n" % content_type
+            ).encode("latin-1"))
+            writer.write(b"%x\r\n%s\r\n" % (len(chunk1), chunk1))
+            await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+            await asyncio.wait_for(release_chunk2.wait(), IO_TIMEOUT)
+            chunk2_sent.set()
+            writer.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(chunk2), chunk2))
+            await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+
+        return handler
+
+    @staticmethod
+    async def _pump_chunked_body(reader, received, updated):
+        while True:
+            size_line = await reader.readline()
+            if not size_line:
+                raise EOFError("chunked body ended before terminating chunk")
+            if not size_line.endswith(b"\r\n"):
+                raise ValueError("chunk size line missing CRLF delimiter: %r" % (size_line,))
+            size = int(size_line[:-2].split(b";", 1)[0].strip(), 16)
+            if size == 0:
+                if await reader.readexactly(2) != b"\r\n":
+                    raise ValueError("terminating chunk missing CRLF delimiter")
+                return
+            received.extend(await reader.readexactly(size))
+            if await reader.readexactly(2) != b"\r\n":
+                raise ValueError("chunk payload missing CRLF delimiter")
+            updated.set()
+
+    async def _wait_for_prefix(self, received, updated, expected, timeout):
+        deadline = time.monotonic() + timeout
+        while len(received) < len(expected):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError("timed out waiting for streamed prefix")
+            updated.clear()
+            await asyncio.wait_for(updated.wait(), remaining)
+
+    async def _stream_http1_with_barrier(self, port, path, chunk1, chunk2, release_chunk2, chunk2_sent,
+                                         first_timeout=IO_TIMEOUT):
+        reader, writer = await self._open_tls_tunnel(port, TARGET_HOST, self.proxy_ca)
+        pump = None
+        try:
+            body = b"{}"
+            writer.write((
+                "POST %s HTTP/1.1\r\n"
+                "Host: %s\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: %d\r\n"
+                "Connection: close\r\n\r\n" % (path, TARGET_HOST, len(body))
+            ).encode("ascii") + body)
+            await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), first_timeout)
+            self.assertIn(b"200", head.split(b"\r\n", 1)[0])
+            received = bytearray()
+            updated = asyncio.Event()
+            pump = asyncio.create_task(self._pump_chunked_body(reader, received, updated))
+            try:
+                await self._wait_for_prefix(received, updated, chunk1, first_timeout)
+            except asyncio.TimeoutError:
+                return False, received, updated, pump
+            self.assertEqual(bytes(received), chunk1)
+            self.assertFalse(chunk2_sent.is_set())
+            release_chunk2.set()
+            await asyncio.wait_for(pump, IO_TIMEOUT)
+            self.assertEqual(await asyncio.wait_for(reader.read(), IO_TIMEOUT), b"")
+            return True, bytes(received), updated, None
+        finally:
+            if pump is not None and not pump.done():
+                pump.cancel()
+                await asyncio.gather(pump, return_exceptions=True)
+            writer.close()
+            await writer.wait_closed()
+
+    async def test_live_http1_sse_streams_before_eof_and_keeps_json_cleaning(self):
+        chunk1 = b'data: {"chunk": 1}\n\n'
+        chunk2 = b'data: {"chunk": 2}\n\n'
+        release_chunk2 = asyncio.Event()
+        chunk2_sent = asyncio.Event()
+        self.routes[TARGET_HOST] = await self.start_origin(
+            self.origin.leaves[TARGET_HOST],
+            self._make_chunked_streaming_handler(
+                "text/event-stream; charset=utf-8", chunk1, chunk2, release_chunk2, chunk2_sent),
+        )
+        Path(self.addon.VERBOSE_FLAG).touch()
+        async with self.running_proxy() as proxy:
+            streamed, body, _, _ = await self._stream_http1_with_barrier(
+                proxy.port, "/v1internal:streamGenerateContent?alt=sse&key=synthetic-secret",
+                chunk1, chunk2, release_chunk2, chunk2_sent)
+            self.assertTrue(streamed)
+            self.assertEqual(body, chunk1 + chunk2)
+            _, _, cleaned = await asyncio.to_thread(self.tls_request, proxy.port, TARGET_HOST, self.proxy_ca)
+            self.assertEqual(cleaned, CLEANED_PAYLOAD)
+        log_text = Path(self.addon.LOG).read_text()
+        self.assertIn(
+            "SHAPE POST https://%s/v1internal:streamGenerateContent 200 -> <streamed, text/event-stream; charset=utf-8>"
+            % TARGET_HOST,
+            log_text,
+        )
+        self.assertNotIn("SHAPE POST https://%s/v1internal:streamGenerateContent?" % TARGET_HOST, log_text)
+        self.assertNotIn("TypeError", log_text)
+
+    async def test_live_http1_stream_method_streams_even_with_json_content_type(self):
+        chunk1 = b'[{"part": 1},'
+        chunk2 = b'{"part": 2}]'
+        release_chunk2 = asyncio.Event()
+        chunk2_sent = asyncio.Event()
+        self.routes[TARGET_HOST] = await self.start_origin(
+            self.origin.leaves[TARGET_HOST],
+            self._make_chunked_streaming_handler(
+                "application/json; charset=UTF-8", chunk1, chunk2, release_chunk2, chunk2_sent),
+        )
+        async with self.running_proxy() as proxy:
+            streamed, body, _, _ = await self._stream_http1_with_barrier(
+                proxy.port, "/v1internal:streamGenerateContent", chunk1, chunk2, release_chunk2, chunk2_sent)
+            self.assertTrue(streamed)
+            self.assertEqual(body, chunk1 + chunk2)
+
+    async def test_negative_control_without_responseheaders_buffers_until_eof(self):
+        chunk1 = b'data: {"chunk": 1}\n\n'
+        chunk2 = b'data: {"chunk": 2}\n\n'
+        release_chunk2 = asyncio.Event()
+        chunk2_sent = asyncio.Event()
+        self.routes[TARGET_HOST] = await self.start_origin(
+            self.origin.leaves[TARGET_HOST],
+            self._make_chunked_streaming_handler(
+                "text/event-stream; charset=utf-8", chunk1, chunk2, release_chunk2, chunk2_sent),
+        )
+
+        def disable_streaming(master):
+            previous = master.addons.get("agy-region-fixer")
+            master.addons.remove(previous)
+            master.addons.add(SimpleNamespace(
+                name="agy-region-fixer",
+                request=self.addon.request,
+                response=self.addon.response,
+            ))
+
+        async with self.running_proxy(configure=disable_streaming) as proxy:
+            reader, writer = await self._open_tls_tunnel(proxy.port, TARGET_HOST, self.proxy_ca)
+            try:
+                body = b"{}"
+                writer.write((
+                    "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\n"
+                    "Host: %s\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Content-Length: %d\r\n"
+                    "Connection: close\r\n\r\n" % (TARGET_HOST, len(body))
+                ).encode("ascii") + body)
+                await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 0.4)
+                self.assertFalse(chunk2_sent.is_set())
+                release_chunk2.set()
+                raw = await asyncio.wait_for(reader.read(), IO_TIMEOUT)
+                self.assertIn(b"200", raw.split(b"\r\n", 1)[0])
+                self.assertIn(chunk1, raw)
+                self.assertIn(chunk2, raw)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    async def test_live_http2_sse_streams_data_frame_before_eof(self):
+        chunk1 = b'data: {"h2": 1}\n\n'
+        chunk2 = b'data: {"h2": 2}\n\n'
+        release_chunk2 = asyncio.Event()
+        chunk2_sent = asyncio.Event()
+
+        async def h2_origin(reader, writer):
+            conn = H2Connection(config=H2Configuration(client_side=False, header_encoding="utf-8"))
+            conn.initiate_connection()
+            writer.write(conn.data_to_send())
+            await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+            stream_id = None
+            while True:
+                data = await asyncio.wait_for(reader.read(65536), IO_TIMEOUT)
+                if not data:
+                    return
+                events = conn.receive_data(data)
+                for event in events:
+                    if isinstance(event, RequestReceived):
+                        stream_id = event.stream_id
+                    elif isinstance(event, DataReceived):
+                        conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                    elif isinstance(event, StreamEnded) and event.stream_id == stream_id:
+                        conn.send_headers(stream_id, [
+                            (":status", "200"),
+                            ("content-type", "text/event-stream; charset=utf-8"),
+                        ])
+                        conn.send_data(stream_id, chunk1, end_stream=False)
+                        writer.write(conn.data_to_send())
+                        await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+                        await asyncio.wait_for(release_chunk2.wait(), IO_TIMEOUT)
+                        chunk2_sent.set()
+                        conn.send_data(stream_id, chunk2, end_stream=True)
+                        writer.write(conn.data_to_send())
+                        await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+                    elif isinstance(event, ConnectionTerminated):
+                        return
+                pending = conn.data_to_send()
+                if pending:
+                    writer.write(pending)
+                    await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+
+        self.routes[TARGET_HOST] = await self.start_origin(
+            self.origin.leaves[TARGET_HOST], h2_origin, alpn_protocols=["h2"])
+        async with self.running_proxy() as proxy:
+            reader, writer = await self._open_tls_tunnel(
+                proxy.port, TARGET_HOST, self.proxy_ca, alpn_protocols=["h2"])
+            try:
+                ssl_object = writer.get_extra_info("ssl_object")
+                self.assertEqual(ssl_object.selected_alpn_protocol(), "h2")
+                conn = H2Connection(config=H2Configuration(client_side=True, header_encoding="utf-8"))
+                conn.initiate_connection()
+                conn.send_headers(1, [
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", TARGET_HOST),
+                    (":path", "/v1internal:streamGenerateContent?alt=sse"),
+                    ("content-type", "application/json"),
+                ])
+                conn.send_data(1, b"{}", end_stream=True)
+                writer.write(conn.data_to_send())
+                await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+
+                status = None
+                received = bytearray()
+                ended = False
+                while not ended:
+                    data = await asyncio.wait_for(reader.read(65536), IO_TIMEOUT)
+                    if not data:
+                        self.fail("HTTP/2 stream closed before END_STREAM")
+                    for event in conn.receive_data(data):
+                        if isinstance(event, ResponseReceived):
+                            status = dict(event.headers).get(":status")
+                        elif isinstance(event, DataReceived):
+                            received.extend(event.data)
+                            conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                            if not release_chunk2.is_set() and bytes(received) == chunk1:
+                                self.assertFalse(chunk2_sent.is_set())
+                                release_chunk2.set()
+                        elif isinstance(event, StreamEnded) and event.stream_id == 1:
+                            ended = True
+                    pending = conn.data_to_send()
+                    if pending:
+                        writer.write(pending)
+                        await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+                self.assertEqual(status, "200")
+                self.assertTrue(release_chunk2.is_set())
+                self.assertEqual(bytes(received), chunk1 + chunk2)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    async def test_stream_large_bodies_config_and_midstream_json_switch(self):
+        custom = self.root / "custom-addon.py"
+        custom.write_text("def response(flow):\n    pass\n", encoding="utf-8")
+        async with self.running_proxy(str(custom)) as custom_proxy:
+            self.assertIsNone(custom_proxy.master.options.stream_large_bodies)
+
+        payload = json.dumps({"items": ["x" * 256 for _ in range(12)]}).encode()
+        self.assertGreater(len(payload), 2048)
+
+        async def chunked_json_origin(reader, writer):
+            await self._read_http_request(reader)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                         b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            midpoint = len(payload) // 2
+            for part in (payload[:midpoint], payload[midpoint:]):
+                writer.write(b"%x\r\n%s\r\n" % (len(part), part))
+                await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+            writer.write(b"0\r\n\r\n")
+            await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+
+        self.routes[TARGET_HOST] = await self.start_origin(self.origin.leaves[TARGET_HOST], chunked_json_origin)
+        Path(self.addon.VERBOSE_FLAG).touch()
+        configured = {}
+
+        def shrink_limit(master):
+            configured["initial"] = master.options.stream_large_bodies
+            master.options.update(stream_large_bodies="1k")
+
+        async with self.running_proxy(configure=shrink_limit) as proxy:
+            self.assertEqual(configured["initial"], str(self.addon.MAX_JSON_BUFFER_BYTES))
+            reader, writer = await self._open_tls_tunnel(proxy.port, TARGET_HOST, self.proxy_ca)
+            try:
+                writer.write((
+                    "GET /v1internal:loadCodeAssist HTTP/1.1\r\n"
+                    "Host: %s\r\nConnection: close\r\n\r\n" % TARGET_HOST
+                ).encode("ascii"))
+                await asyncio.wait_for(writer.drain(), IO_TIMEOUT)
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), IO_TIMEOUT)
+                self.assertIn(b"200", head.split(b"\r\n", 1)[0])
+                received = bytearray()
+                updated = asyncio.Event()
+                await asyncio.wait_for(self._pump_chunked_body(reader, received, updated), IO_TIMEOUT)
+                self.assertEqual(await asyncio.wait_for(reader.read(), IO_TIMEOUT), b"")
+                self.assertEqual(bytes(received), payload)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        log_text = Path(self.addon.LOG).read_text()
+        self.assertIn("SHAPE GET https://%s/v1internal:loadCodeAssist 200 -> <streamed, application/json>" % TARGET_HOST,
+                      log_text)
 
 
 if __name__ == "__main__":

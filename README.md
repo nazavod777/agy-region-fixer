@@ -110,6 +110,7 @@ flowchart LR
 
 - `agy` → shim → if the proxy is alive and `ca-bundle.pem` is readable, sets `SSL_CERT_FILE=ca-bundle.pem` and `HTTPS_PROXY=127.0.0.1:PORT` → the real binary `agy.real`; `NO_PROXY` is left as is
 - the proxy decrypts TLS only when both the `CONNECT` host and the TLS SNI name the same `*.googleapis.com` host; every other tunnel gets the client's original bytes, and the remote server's own certificate reaches the client
+- on `*.googleapis.com`, SSE (`streamGenerateContent?alt=sse`), `:stream*` methods, `alt=sse`/`alt=media`, gRPC/Connect/non-JSON responses, and responses with `Content-Length` above 2 MiB stream immediately without buffering; other JSON responses of unknown length switch to streaming once they exceed 2 MiB, while smaller normal JSON responses such as `loadCodeAssist` remain buffered, inspected, and cleaned
 - `ca-bundle.pem` = public roots from `certifi` + the local proxy CA (never its private key). Many clients treat `SSL_CERT_FILE` as their *whole* trust store, so the bundle lets them verify both Google API hosts (local CA) and passed-through sites (public roots). The proxy rebuilds it on every start; `mitmproxy-ca-cert.pem` stays as it is
 - if the proxy is down or the bundle is missing, the shim just calls `agy` without them: you get the old eligibility error, but nothing breaks
 - by default the log holds only cleaning facts (`CLEANED …`)
@@ -182,7 +183,7 @@ Removes the proxy, tasks and shim; the `agy` binary goes back in place — even 
 
 🔎 **Verbose mode:** logging every URL is switched on with a `verbose.flag` file in the install directory (`touch /opt/agy-region-fixer/verbose.flag`; on Windows create the file in `%USERPROFILE%\.agy-region-fixer`). No proxy restart needed — the flag is checked on every request; delete the file to turn it off.
 
-🔬 In verbose mode the addon also logs the **shape** of every JSON answer from Google (`SHAPE <method> <url> <status> -> {field: type}`): field names and types only, never values (except enumerations such as `reasonCode` and `tierId`). If the warning stays after installing, this is what shows whether the API changed — attach the `SHAPE` lines to an issue.
+🔬 In verbose mode the addon also logs the **shape** of every JSON answer from Google (`SHAPE <method> <url> <status> -> {field: type}`): field names and types only, never values (except enumerations such as `reasonCode` and `tierId`). If the warning stays after installing, this is what shows whether the API changed — attach the `SHAPE` lines to an issue. Streamed responses are not parsed and are logged as `<streamed, content-type>` (without query strings).
 
 The proxy runs `addon.py` directly with the venv's Python (`python -I addon.py --port PORT --confdir CA_DIR`), registering the filtering hooks once. It does not use mitmdump's script autoreloader or poll the addon file every second. Changes to `addon.py` take effect after a proxy restart; rerunning the installer restores the files and restarts it. A custom `AGY_ADDON_URL` can still provide a hook-only mitmproxy addon: it is saved as `custom-addon.py` and loaded once by the standard bootstrap through `--addon`; the `*.googleapis.com`-only interception and `ca-bundle.pem` stay active. Other HTTPS contents stay encrypted (a raw TCP passthrough), so its HTTP request/response hooks only receive decrypted `*.googleapis.com` HTTPS traffic; connection metadata such as `CONNECT` host names is still visible to its connection-level hooks. A custom addon runs as trusted Python code inside the proxy process — it is not sandboxed. Changes to that file also require a proxy restart. Use the uninstall script to remove the installation.
 
@@ -203,13 +204,13 @@ It opens its own `CONNECT` tunnels and trusts exactly one file per check (no cur
 
 ## ✅ Test status
 
-The native GitHub Actions jobs linked below all passed on the current code (verified across all three OSes in [run 48772981174](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174) before updating these README links).
+The native GitHub Actions jobs linked below all passed on the current code (verified across all three OSes in [run 52640698953](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953) before updating these README links).
 
 | <img src="assets/c-ubuntu.svg" height="20" align="absmiddle" alt="ubuntu-latest"> | <img src="assets/c-macos-latest.svg" height="20" align="absmiddle" alt="macos-latest"> | <img src="assets/c-windows-latest.svg" height="20" align="absmiddle" alt="windows-latest"> |
 |:---:|:---:|:---:|
-| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604078) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604399) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604454) |
+| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953/job/162901491774) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953/job/162901491212) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953/job/162901491736) |
 
-The checks use a synthetic CLI and cover the proxy, `ca-bundle.pem`, `addon.py --verify-proxy --strict` (all five checks A–E: `*.googleapis.com` interception, wrong-CA rejection, non-Google TLS passthrough, and combined bundle trust), offline real-TLS regressions, event-triggered automatic repair, watcher scenarios, and uninstall. CI does not test real `agy login` or real CLI requests to Google's API. Windows runs with administrator privileges and UAC disabled, so Task Scheduler under a standard user account and a real AppExecAlias remain unverified.
+The checks use a synthetic CLI and cover the proxy, `ca-bundle.pem`, `addon.py --verify-proxy --strict` (all five checks A–E: `*.googleapis.com` interception, wrong-CA rejection, non-Google TLS passthrough, and combined bundle trust), offline real-TLS regressions (including HTTP/1.1 and HTTP/2 live-streaming regressions), event-triggered automatic repair, watcher scenarios, and uninstall. CI does not test real `agy login` or real CLI requests to Google's API. Windows runs with administrator privileges and UAC disabled, so Task Scheduler under a standard user account and a real AppExecAlias remain unverified.
 
 The earlier live Linux check with the real CLI and model returned `BYPASS_OK`; it is a historical result, not a new check of this revision.
 

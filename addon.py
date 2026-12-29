@@ -15,6 +15,7 @@ import string
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import unquote
 from mitmproxy import http
 
 LOG = "@@LOG@@"
@@ -28,6 +29,10 @@ GOOGLEAPIS_HOST_RE = r"(?a)\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+googleap
 _TARGET_HOST = re.compile(r"(?a)\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+googleapis\.com\Z")
 _MAX_HOST_LENGTH = 253
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+MAX_JSON_BUFFER_BYTES = 2 * 1024 * 1024
+_BUFFERABLE_MEDIA_TYPES = frozenset({"application/json", "text/json", "application/problem+json"})
+_STREAM_ALT_VALUES = frozenset({"sse", "media"})
+_STREAM_METHOD_PATH = re.compile(r"(?a):stream(?:[A-Z_][A-Za-z0-9_]*)?\Z")
 
 PROXY_CA_NAME = "mitmproxy-ca-cert.pem"
 CA_BUNDLE_NAME = "ca-bundle.pem"
@@ -112,16 +117,58 @@ def request(flow: http.HTTPFlow):
     if _is_target_flow(flow) and os.path.exists(VERBOSE_FLAG):
         _log(f"REQ {flow.request.method} {flow.request.pretty_url}")
 
+def _should_stream_response(flow: http.HTTPFlow) -> bool:
+    if not _is_target_flow(flow):
+        return True
+    media_type = flow.response.headers.get("content-type", "").split(";", 1)[0].strip().translate(_ASCII_LOWER)
+    if media_type and media_type not in _BUFFERABLE_MEDIA_TYPES:
+        return True
+    for key, value in flow.request.query.items(multi=True):
+        if key.translate(_ASCII_LOWER) == "alt" and value.translate(_ASCII_LOWER) in _STREAM_ALT_VALUES:
+            return True
+    path = unquote(flow.request.path.split("?", 1)[0])
+    if _STREAM_METHOD_PATH.search(path) is not None:
+        return True
+    content_length = flow.response.headers.get("content-length", "")
+    if content_length:
+        try:
+            if int(content_length) > MAX_JSON_BUFFER_BYTES:
+                return True
+        except ValueError:
+            pass
+    return False
+
+def responseheaders(flow: http.HTTPFlow):
+    if flow.response is None or flow.response.stream:
+        return
+    if _should_stream_response(flow):
+        flow.response.stream = True
+
 def response(flow: http.HTTPFlow):
     # clean ONLY responses from Google API domains; leave other sites alone
-    if not _is_target_flow(flow):
+    if flow.response is None or not _is_target_flow(flow):
         return
     verbose = os.path.exists(VERBOSE_FLAG)
+    if flow.response.stream:
+        if verbose:
+            url = flow.request.pretty_url.split("?", 1)[0]
+            content_type = flow.response.headers.get("content-type", "?")
+            _log("SHAPE %s %s %s -> <streamed, %s>" % (
+                flow.request.method, url, flow.response.status_code, content_type))
+        return
     try:
         body = flow.response.get_text()
     except Exception:
         if verbose:
-            _log("SHAPE %s %s %s -> <undecodable body>" % (flow.request.method, flow.request.pretty_url.split("?")[0], flow.response.status_code))
+            _log("SHAPE %s %s %s -> <undecodable body>" % (
+                flow.request.method, flow.request.pretty_url.split("?", 1)[0], flow.response.status_code))
+        return
+    if body is None:
+        if verbose:
+            url = flow.request.pretty_url.split("?", 1)[0]
+            content_type = flow.response.headers.get("content-type", "?")
+            _log("SHAPE %s %s %s -> <no body, %s>" % (
+                flow.request.method, url, flow.response.status_code, content_type))
         return
     if verbose:
         _log_shape(flow, body)
@@ -309,7 +356,13 @@ def create_proxy(port, confdir, addon_path=None):
     # Bootstrap-owned policy runs before any filtering hooks, custom ones included.
     master.addons.add(_TlsPolicy(), _CaBundlePublisher(os.path.expanduser(confdir)))
     if addon_path is None:
-        filtering = SimpleNamespace(name="agy-region-fixer", request=request, response=response)
+        master.options.update(stream_large_bodies=str(MAX_JSON_BUFFER_BYTES))
+        filtering = SimpleNamespace(
+            name="agy-region-fixer",
+            request=request,
+            responseheaders=responseheaders,
+            response=response,
+        )
     else:
         # Preserve the ordinary mitmproxy script contract for AGY_ADDON_URL:
         # module-level hooks and an optional addons list; no executable main.

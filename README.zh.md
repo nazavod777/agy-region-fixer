@@ -110,6 +110,7 @@ flowchart LR
 
 - `agy` → shim → 若代理正常且 `ca-bundle.pem` 可读，则设置 `SSL_CERT_FILE=ca-bundle.pem` 和 `HTTPS_PROXY=127.0.0.1:PORT` → 真正的二进制 `agy.real`；`NO_PROXY` 保持不变
 - 只有当 `CONNECT` 主机和 TLS SNI 指向同一个 `*.googleapis.com` 主机时，代理才会解密 TLS；其他隧道一律转发客户端的原始字节，客户端收到的是远程服务器自己的证书
+- 在 `*.googleapis.com` 上，SSE（`streamGenerateContent?alt=sse`）、`:stream*` 方法、`alt=sse`/`alt=media`、gRPC/Connect 及其他非 JSON 响应，以及 `Content-Length` 超过 2 MiB 的响应会立即流式转发而不缓冲；其他长度未知的 JSON 响应在超过 2 MiB 后切换为流式转发，而较小的普通 JSON 响应（如 `loadCodeAssist`）仍会缓冲、检查并清理
 - `ca-bundle.pem` = `certifi` 的公共根证书 + 本地代理 CA（不含其私钥）。许多客户端把 `SSL_CERT_FILE` 当作*全部*信任库，因此该证书包既能验证 Google API 主机（本地 CA），也能验证直通的网站（公共根证书）。代理每次启动时都会重新生成它；`mitmproxy-ca-cert.pem` 保持不变
 - 若代理未运行或证书包缺失，shim 会直接调用 `agy`，不设置这些变量：你会看到原来的资格错误，但不会损坏任何东西
 - 默认日志只记录清理事件（`CLEANED …`）
@@ -182,7 +183,7 @@ $env:AGY_BYPASS_PORT="8081"; powershell -ExecutionPolicy Bypass -File install.ps
 
 🔎 **详细模式：** 在安装目录中创建 `verbose.flag` 文件即可记录所有 URL（`touch /opt/agy-region-fixer/verbose.flag`；Windows 上在 `%USERPROFILE%\.agy-region-fixer` 中创建该文件）。无需重启代理 —— 每个请求都会检查该文件；删除文件即可关闭。
 
-🔬 详细模式下，插件还会记录 Google 每个 JSON 响应的**结构**（`SHAPE <方法> <url> <状态> -> {字段: 类型}`）：只记录字段名和类型，不记录值（`reasonCode`、`tierId` 等枚举除外）。如果安装后警告仍在，这些行可以显示 API 是否变化 —— 请把 `SHAPE` 行附在 issue 中。
+🔬 详细模式下，插件还会记录 Google 每个 JSON 响应的**结构**（`SHAPE <方法> <url> <状态> -> {字段: 类型}`）：只记录字段名和类型，不记录值（`reasonCode`、`tierId` 等枚举除外）。如果安装后警告仍在，这些行可以显示 API 是否变化 —— 请把 `SHAPE` 行附在 issue 中。流式响应不会被解析，而是记录为 `<streamed, content-type>`（不含查询参数）。
 
 代理通过 venv 中的 Python 直接运行 `addon.py`（`python -I addon.py --port PORT --confdir CA_DIR`），并只注册一次过滤钩子。它不使用 mitmdump 的脚本自动重载器，也不会每秒检查插件文件。修改 `addon.py` 后需要重启代理才会生效；重新运行安装脚本可恢复文件并重启代理。自定义 `AGY_ADDON_URL` 仍可提供仅包含 mitmproxy 钩子的插件：文件保存为 `custom-addon.py`，由标准启动程序通过 `--addon` 加载一次；仅拦截 `*.googleapis.com` 的策略和 `ca-bundle.pem` 依然生效。其他 HTTPS 内容保持加密（原始 TCP 直通），因此其 HTTP 请求/响应钩子只会收到解密后的 `*.googleapis.com` HTTPS 流量；但连接元数据（例如 `CONNECT` 主机名）仍对其连接级钩子可见。自定义插件作为受信任的 Python 代码在代理进程内运行，不处于沙箱中。修改该文件后也需要重启代理。需要移除安装时，请使用卸载脚本。
 
@@ -203,13 +204,13 @@ $env:AGY_BYPASS_PORT="8081"; powershell -ExecutionPolicy Bypass -File install.ps
 
 ## ✅ 测试状态
 
-下方链接中的三平台原生 GitHub Actions 任务均已在当前代码上通过（在更新这些 README 链接前已于 [运行 48772981174](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174) 中完成完整三平台矩阵验证）。
+下方链接中的三平台原生 GitHub Actions 任务均已在当前代码上通过（在更新这些 README 链接前已于 [运行 52640698953](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953) 中完成完整三平台矩阵验证）。
 
 | <img src="assets/c-ubuntu.svg" height="20" align="absmiddle" alt="ubuntu-latest"> | <img src="assets/c-macos-latest.svg" height="20" align="absmiddle" alt="macos-latest"> | <img src="assets/c-windows-latest.svg" height="20" align="absmiddle" alt="windows-latest"> |
 |:---:|:---:|:---:|
-| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604078) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604399) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/48772981174/job/149941604454) |
+| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953/job/162901491774) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953/job/162901491212) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953/job/162901491736) |
 
-检查使用模拟 CLI，覆盖代理、`ca-bundle.pem`、`addon.py --verify-proxy --strict`（全部五项检查 A–E：`*.googleapis.com` 拦截、拒绝无关 CA、非 Google HTTPS 直通、合并信任包验证）、离线真实 TLS 回归测试、事件触发的自动修复、监视程序场景和卸载。CI 不测试真实的 `agy login` 或真实 CLI 对 Google API 的请求。Windows 运行器使用管理员权限并禁用用户账户控制（UAC），因此普通用户账户下的任务计划程序和真实 AppExecAlias 仍未验证。
+检查使用模拟 CLI，覆盖代理、`ca-bundle.pem`、`addon.py --verify-proxy --strict`（全部五项检查 A–E：`*.googleapis.com` 拦截、拒绝无关 CA、非 Google HTTPS 直通、合并信任包验证）、离线真实 TLS 回归测试（含 HTTP/1.1 与 HTTP/2 实时流式回归）、事件触发的自动修复、监视程序场景和卸载。CI 不测试真实的 `agy login` 或真实 CLI 对 Google API 的请求。Windows 运行器使用管理员权限并禁用用户账户控制（UAC），因此普通用户账户下的任务计划程序和真实 AppExecAlias 仍未验证。
 
 此前使用真实 CLI 和模型进行的 Linux 实机检查返回了 `BYPASS_OK`；这是历史结果，不是对此版本的新验证。
 

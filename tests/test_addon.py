@@ -116,15 +116,20 @@ class AddonTests(unittest.TestCase):
         self.addon.LOG = str(self.root / "mitm.log")
         self.addon.VERBOSE_FLAG = str(self.root / "verbose.flag")
 
-    def flow(self, body, host="daily-cloudcode-pa.googleapis.com", host_header=None, scheme="https"):
+    def flow(self, body, host="daily-cloudcode-pa.googleapis.com", host_header=None, scheme="https",
+             path="/v1internal:loadCodeAssist", headers=None, stream=False):
         content = json.dumps(body).encode() if isinstance(body, dict) else body
-        request = http.Request.make("POST", f"{scheme}://{host}/v1internal:loadCodeAssist")
+        request = http.Request.make("POST", f"{scheme}://{host}{path}")
         if host_header is not None:
             request.headers["Host"] = host_header
-        return SimpleNamespace(
-            request=request,
-            response=http.Response.make(200, content, {"content-type": "application/json"}),
-        )
+        response_headers = {"content-type": "application/json"} if headers is None else dict(headers)
+        response = http.Response.make(200, content, response_headers)
+        # Response.make recalculates content-length from content; restore explicit header values.
+        for key, value in response_headers.items():
+            if key.lower() == "content-length":
+                response.headers[key] = value
+        response.stream = stream
+        return SimpleNamespace(request=request, response=response)
 
     def test_misleading_host_header_is_not_rewritten(self):
         body = {"ineligibleTiers": [{"tierId": "free-tier"}]}
@@ -216,6 +221,118 @@ class AddonTests(unittest.TestCase):
         flag.unlink()
         self.addon.response(flow)
         self.assertEqual(log.read_text(), text)
+
+    def test_responseheaders_streams_non_json_sse_grpc_connect_paths_and_large_bodies(self):
+        cases = (
+            ("sse", "/v1internal:loadCodeAssist", {"content-type": "text/event-stream"}, {}),
+            ("sse charset uppercase", "/v1internal:loadCodeAssist",
+             {"content-type": "Text/Event-Stream; charset=utf-8"}, {}),
+            ("grpc", "/v1internal:loadCodeAssist", {"content-type": "application/grpc"}, {}),
+            ("grpc+proto", "/v1internal:loadCodeAssist", {"content-type": "application/grpc+proto"}, {}),
+            ("grpc-web+proto", "/v1internal:loadCodeAssist", {"content-type": "application/grpc-web+proto"}, {}),
+            ("connect+proto", "/v1internal:loadCodeAssist", {"content-type": "application/connect+proto"}, {}),
+            ("connect+json", "/v1internal:loadCodeAssist", {"content-type": "application/connect+json"}, {}),
+            ("ndjson", "/v1internal:loadCodeAssist", {"content-type": "application/x-ndjson"}, {}),
+            ("jsonl", "/v1internal:loadCodeAssist", {"content-type": "application/jsonl"}, {}),
+            ("stream+json", "/v1internal:loadCodeAssist", {"content-type": "application/stream+json"}, {}),
+            ("octet-stream", "/v1internal:loadCodeAssist", {"content-type": "application/octet-stream"}, {}),
+            ("text/plain", "/v1internal:loadCodeAssist", {"content-type": "text/plain"}, {}),
+            ("image/png", "/v1internal:loadCodeAssist", {"content-type": "image/png"}, {}),
+            ("alt=sse with json", "/v1internal:loadCodeAssist?alt=sse", {"content-type": "application/json"}, {}),
+            ("ALT=SSE with json", "/v1internal:loadCodeAssist?foo=1&ALT=SSE", {"content-type": "application/json"}, {}),
+            ("alt=media with json", "/v1internal:loadCodeAssist?alt=media", {"content-type": "application/json"}, {}),
+            ("streamGenerateContent path", "/v1internal:streamGenerateContent",
+             {"content-type": "application/json"}, {}),
+            ("encoded colon stream path", "/v1internal%3AstreamGenerateContent",
+             {"content-type": "application/json"}, {}),
+            ("streamGenerateChat path", "/v1internal:streamGenerateChat",
+             {"content-type": "application/json"}, {}),
+            ("streamProxyCommand path", "/v1internal:streamProxyCommand",
+             {"content-type": "application/json"}, {}),
+            ("bare :stream path", "/v1internal:stream", {"content-type": "application/json"}, {}),
+            ("oversized content-length", "/v1internal:loadCodeAssist",
+             {"content-type": "application/json",
+              "content-length": str(self.addon.MAX_JSON_BUFFER_BYTES + 1)}, {}),
+            ("other host", "/v1internal:loadCodeAssist", {"content-type": "application/json"},
+             {"host": "example.com"}),
+            ("mismatched Host header", "/v1internal:loadCodeAssist", {"content-type": "application/json"},
+             {"host": "daily-cloudcode-pa.googleapis.com", "host_header": "example.com", "scheme": "http"}),
+        )
+        for label, path, headers, extra in cases:
+            with self.subTest(label=label):
+                flow = self.flow(b"{}", path=path, headers=headers, **extra)
+                self.addon.responseheaders(flow)
+                self.assertIs(flow.response.stream, True)
+
+    def test_responseheaders_buffers_target_json_and_preserves_existing_stream_hook(self):
+        buffered = (
+            ("application/json", "/v1internal:loadCodeAssist", {"content-type": "application/json"}),
+            ("uppercase json with charset", "/v1internal:loadCodeAssist",
+             {"content-type": "Application/JSON; charset=utf-8"}),
+            ("text/json", "/v1internal:loadCodeAssist", {"content-type": "text/json"}),
+            ("problem+json", "/v1internal:loadCodeAssist", {"content-type": "application/problem+json"}),
+            ("absent content-type", "/v1internal:loadCodeAssist", {}),
+            ("upstream-1 prefix in path", "/v1/projects/upstream-1/v1internal:loadCodeAssist",
+             {"content-type": "application/json"}),
+            ("streamlineConfig path", "/v1internal:streamlineConfig", {"content-type": "application/json"}),
+            ("exact max content-length", "/v1internal:loadCodeAssist",
+             {"content-type": "application/json",
+              "content-length": str(self.addon.MAX_JSON_BUFFER_BYTES)}),
+            ("malformed content-length", "/v1internal:loadCodeAssist",
+             {"content-type": "application/json", "content-length": "not-an-int"}),
+        )
+        for label, path, headers in buffered:
+            with self.subTest(label=label):
+                flow = self.flow(b"{}", path=path, headers=headers)
+                self.addon.responseheaders(flow)
+                self.assertIs(flow.response.stream, False)
+
+        def callback(chunk):
+            return chunk
+
+        flow = self.flow(b"{}", headers={"content-type": "text/event-stream"}, stream=callback)
+        self.addon.responseheaders(flow)
+        self.assertIs(flow.response.stream, callback)
+
+        no_response = SimpleNamespace(request=self.flow(b"{}").request, response=None)
+        self.addon.responseheaders(no_response)
+        self.addon.response(no_response)
+
+    def test_response_skips_streamed_and_bodyless_responses_safely(self):
+        log = Path(self.addon.LOG)
+        flag = Path(self.addon.VERBOSE_FLAG)
+        payload = {"ineligibleTiers": [{"tierId": "free-tier"}]}
+        path = "/v1internal:streamGenerateContent?alt=sse&key=synthetic-secret"
+        headers = {"content-type": "text/event-stream; charset=utf-8"}
+
+        for verbose in (False, True):
+            if verbose:
+                flag.touch()
+            elif flag.exists():
+                flag.unlink()
+            if log.exists():
+                log.unlink()
+            with self.subTest(verbose=verbose):
+                streamed = self.flow(payload, path=path, headers=headers, stream=True)
+                original = streamed.response.raw_content
+                with mock.patch.object(streamed.response, "get_text",
+                                       side_effect=AssertionError("must not decode streamed response")):
+                    self.addon.response(streamed)
+                self.assertEqual(streamed.response.raw_content, original)
+
+                bodyless = self.flow(b"", path=path, headers={"content-type": "application/json"}, stream=False)
+                bodyless.response.raw_content = None
+                self.addon.response(bodyless)
+                self.assertIsNone(bodyless.response.raw_content)
+
+                if verbose:
+                    text = log.read_text()
+                    self.assertIn("<streamed, text/event-stream; charset=utf-8>", text)
+                    self.assertIn("<no body, application/json>", text)
+                    self.assertNotIn("synthetic-secret", text)
+                    self.assertNotIn("?alt=sse", text)
+                else:
+                    self.assertFalse(log.exists())
 
 
 def non_ca_leaf_pem():
