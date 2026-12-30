@@ -71,7 +71,7 @@ curl -fsSL https://raw.githubusercontent.com/nazavod777/agy-region-fixer/master/
 ```
 
 </td></tr>
-<tr><td width="260"><img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows"><br><sub>10/11 · python.org 的 Python 3.12/3.13，无需管理员权限</sub></td><td>
+<tr><td width="260"><img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows"><br><sub>10/11 · python.org 的 Python 3.12–3.14，无需管理员权限</sub></td><td>
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (irm https://raw.githubusercontent.com/nazavod777/agy-region-fixer/master/install.ps1)"
@@ -87,7 +87,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (irm https://raw.git
 
 ### 📋 环境要求
 
-- <img src="assets/c-python.svg" height="20" align="absmiddle" alt="Python"> **3.12 或 3.13**（mitmproxy 12.x 的要求），且须为包含 `ctypes`、`ssl`、`zlib` 的完整构建。安装脚本会检查 `PATH` 中所有 `python3.13`/`python3.12`/`python3`，并跳过不完整的版本（例如未安装 `libffi-dev` 就从源码编译的 Python）
+- <img src="assets/c-python.svg" height="20" align="absmiddle" alt="Python"> **3.12、3.13 或 3.14**（mitmproxy 12.x 要求 Python >=3.12；这些安装脚本支持经测试的 3.12–3.14）。在 Linux/macOS 上，`install.sh` 需要包含 `ctypes`、`ssl`、`zlib` 的完整构建（3.14 还需 `compression.zstd`），会检查 `PATH` 中所有 `python3`/`python3.14`/`python3.13`/`python3.12` 并跳过不完整的版本（例如未安装 `libffi-dev` 就从源码编译的 Python，或缺少 `libzstd-dev` 的 Python 3.14）；在 Windows 上，`install.ps1` 检查 `python3`/`python` 版本并通过 `mitmdump --version` 验证生成的 venv
 - <img src="assets/c-curl.svg" height="20" align="absmiddle" alt="curl">，以及已安装并登录的 Antigravity CLI
 - 📦 **任何方式安装的 `agy`** —— 安装脚本像你自己的 shell 一样查找它（`sudo` 会隐藏 `~/.local/bin`、`/snap/bin`、nvm、bun、cargo 等）：
   - <img src="assets/c-npm.svg" height="20" align="absmiddle" alt="npm"> <img src="assets/c-nodejs.svg" height="20" align="absmiddle" alt="Node.js"> <img src="assets/c-bun.svg" height="20" align="absmiddle" alt="Bun"> <img src="assets/c-homebrew.svg" height="20" align="absmiddle" alt="Homebrew"> <img src="assets/c-cargo.svg" height="20" align="absmiddle" alt="Cargo"> 普通二进制文件、npm/brew/cargo 的链接、root 所有的 `/usr/local/bin/agy` → 二进制文件被移到 `agy.real`，由 shim 取代；
@@ -204,13 +204,13 @@ $env:AGY_BYPASS_PORT="8081"; powershell -ExecutionPolicy Bypass -File install.ps
 
 ## ✅ 测试状态
 
-下方链接中的三平台原生 GitHub Actions 任务均已在当前代码上通过（在更新这些 README 链接前已于 [运行 52640698953](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953) 中完成完整三平台矩阵验证）。
+下方链接中的 GitHub Actions 任务均已在更新这些 README 链接前于当前代码上通过：三平台矩阵在 [运行 52646384516](https://github.com/nazavod777/agy-region-fixer/actions/runs/52646384516) 中验证了 Python 3.14，Ubuntu 也在 [运行 52646388498](https://github.com/nazavod777/agy-region-fixer/actions/runs/52646388498)（[任务 162920607976](https://github.com/nazavod777/agy-region-fixer/actions/runs/52646388498/job/162920607976)）中验证了 Python 3.12。
 
 | <img src="assets/c-ubuntu.svg" height="20" align="absmiddle" alt="ubuntu-latest"> | <img src="assets/c-macos-latest.svg" height="20" align="absmiddle" alt="macos-latest"> | <img src="assets/c-windows-latest.svg" height="20" align="absmiddle" alt="windows-latest"> |
 |:---:|:---:|:---:|
-| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953/job/162901491774) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953/job/162901491212) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953/job/162901491736) |
+| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/52646384516/job/162928464852) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/52646384516/job/162928414588) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/52646384516/job/162928417392) |
 
-检查使用模拟 CLI，覆盖代理、`ca-bundle.pem`、`addon.py --verify-proxy --strict`（全部五项检查 A–E：`*.googleapis.com` 拦截、拒绝无关 CA、非 Google HTTPS 直通、合并信任包验证）、离线真实 TLS 回归测试（含 HTTP/1.1 与 HTTP/2 实时流式回归）、事件触发的自动修复、监视程序场景和卸载。CI 不测试真实的 `agy login` 或真实 CLI 对 Google API 的请求。Windows 运行器使用管理员权限并禁用用户账户控制（UAC），因此普通用户账户下的任务计划程序和真实 AppExecAlias 仍未验证。
+检查使用模拟 CLI，覆盖 Python 解释器选择与 venv 版本校验、代理、`ca-bundle.pem`、`addon.py --verify-proxy --strict`（全部五项检查 A–E：`*.googleapis.com` 拦截、拒绝无关 CA、非 Google HTTPS 直通、合并信任包验证）、离线真实 TLS 回归测试（含 HTTP/1.1 与 HTTP/2 实时流式回归）、事件触发的自动修复、监视程序场景和卸载。CI 不测试真实的 `agy login` 或真实 CLI 对 Google API 的请求。Windows 运行器使用管理员权限并禁用用户账户控制（UAC），因此普通用户账户下的任务计划程序和真实 AppExecAlias 仍未验证。
 
 此前使用真实 CLI 和模型进行的 Linux 实机检查返回了 `BYPASS_OK`；这是历史结果，不是对此版本的新验证。
 

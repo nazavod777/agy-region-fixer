@@ -16,8 +16,9 @@
 #              powershell -ExecutionPolicy Bypass -File install.ps1  (Windows)
 # Uninstall:   bash  <prefix>/uninstall.sh   |  powershell <prefix>\uninstall.ps1
 #
-# Requires:    Python 3.12 or 3.13 (mitmproxy 12.x needs it; if the default
-#              python3 is a different version, the installer finds python3.13/python3.12),
+# Requires:    Python 3.12, 3.13 or 3.14 (mitmproxy 12.x requires >=3.12; this
+#              installer supports 3.12-3.14 and searches python3, python3.14,
+#              python3.13, python3.12),
 #              curl, and an installed, logged-in Antigravity CLI (`agy login`).
 # Custom port: AGY_BYPASS_PORT=8081 bash install.sh
 #
@@ -74,51 +75,66 @@ if [[ $NEED_ROOT -eq 1 ]]; then
   command -v systemctl >/dev/null || err "systemd not found (containers/WSL1 are not supported)"
 fi
 
-# mitmproxy 12.x needs python >=3.12, <3.14 (on 3.14 pip silently installs a broken
-# environment without pyparsing). The version alone is not enough: a Python built from
-# source without dev headers lacks stdlib C modules, and mitmdump crashes at start
-# ("No module named '_ctypes'"). Without these three it never starts (measured on
-# mitmproxy 12.3.1); anything else is caught by checking the finished venv.
+# mitmproxy 12.x requires python >=3.12; this installer supports 3.12-3.14 (the tested
+# versions). The version alone is not enough: a Python built from source without dev
+# headers lacks stdlib C modules, and mitmdump crashes at start ("No module named
+# '_ctypes'", or "No module named '_zstd'" on 3.14 because mitmproxy uses stdlib
+# compression.zstd instead of backports.zstd).
+# Without these modules it never starts (measured on mitmproxy 12.3.1); anything else is
+# caught by checking the finished venv.
 # an array, not a string: bash 3.2 applies a temporary IFS (see `IFS=$'\t' read` below)
 # inside process substitution, so a word-split string would arrive as one argument
 PY_REQUIRED_MODULES=(ctypes ssl zlib)
-PY_DEV_HINT="Debian/Ubuntu: apt install python3.12 python3.12-venv; macOS: brew install python@3.12 (or xcode-select --install); a self-built Python needs libffi-dev libssl-dev zlib1g-dev before ./configure"
+PY_DEV_HINT="Debian/Ubuntu: apt install python3.12 python3.12-venv; macOS: brew install python@3.12 (or xcode-select --install); a self-built Python needs libffi-dev libssl-dev zlib1g-dev (plus libzstd-dev for 3.14) before ./configure"
 
-# prints "OK<TAB>realpath" if the interpreter fits, otherwise "NO<TAB>reason"
+# prints "OK<TAB>key<TAB>key" if the interpreter fits, otherwise "NO<TAB>key<TAB>reason"
+# (key is always non-empty so Bash IFS=$'\t' read never collapses consecutive tabs)
 python_check() {
-  "$1" - "${PY_REQUIRED_MODULES[@]}" 2>/dev/null <<'PYCHECK' || printf 'NO\tdoes not run\n'
-import os, sys
+  local py_path="$1"
+  "$py_path" - "$py_path" "${PY_REQUIRED_MODULES[@]}" 2>/dev/null <<'PYCHECK' || printf 'NO\t%s\tdoes not run\n' "$py_path"
+import importlib, os, sys
+target = sys.argv[1]
+key = os.path.realpath(target) or target
 v = sys.version_info
-if not (3, 12) <= v[:2] < (3, 14):
-    print("NO\tversion %d.%d.%d (need 3.12 or 3.13)" % v[:3]); sys.exit(0)
+if not (3, 12) <= v[:2] < (3, 15):
+    print("NO\t%s\tversion %d.%d.%d (need 3.12, 3.13 or 3.14)" % (key, v[0], v[1], v[2])); sys.exit(0)
+required = list(sys.argv[2:])
+if v[:2] >= (3, 14):
+    required.append("compression.zstd")
 missing = []
-for name in sys.argv[1:]:
+for name in required:
     try:
-        __import__(name)
+        importlib.import_module(name)
     except Exception:
         missing.append(name)
 if missing:
-    print("NO\t%d.%d.%d without stdlib modules: %s" % (v[0], v[1], v[2], " ".join(missing)))
+    print("NO\t%s\t%d.%d.%d without stdlib modules: %s" % (key, v[0], v[1], v[2], " ".join(missing)))
 else:
-    print("OK\t" + os.path.realpath(sys.executable))
+    ok_key = os.path.realpath(sys.executable) or key
+    print("OK\t%s\t%s" % (ok_key, ok_key))
 PYCHECK
 }
 
-# every python3.13 / python3.12 / python3 on PATH (not only the first one: /usr/local
-# often shadows a working distro build), deduplicated by the real interpreter
+# every python3 / python3.14 / python3.13 / python3.12 on PATH (preferring the active
+# python3 first so setup-python/pyenv defaults win when usable, while still falling back
+# past a broken /usr/local build), deduplicated by the real interpreter
 PY_CANDIDATES=()
 PY_REJECTED=""
 PY_SEEN=$'\n'
-for PY_NAME in python3.13 python3.12 python3; do
+PY_REJECTED_SEEN=$'\n'
+for PY_NAME in python3 python3.14 python3.13 python3.12; do
   while IFS= read -r PY_PATH; do
     [[ -n "$PY_PATH" ]] || continue
-    IFS=$'\t' read -r PY_STATUS PY_INFO < <(python_check "$PY_PATH") || PY_STATUS=""
+    IFS=$'\t' read -r PY_STATUS PY_KEY PY_INFO < <(python_check "$PY_PATH") || PY_STATUS=""
+    [[ -n "$PY_KEY" ]] || PY_KEY="$PY_PATH"
     [[ -n "$PY_INFO" ]] || PY_INFO="printed nothing"
     if [[ "$PY_STATUS" == OK ]]; then
-      [[ "$PY_SEEN" == *$'\n'"$PY_INFO"$'\n'* ]] && continue
-      PY_SEEN="$PY_SEEN$PY_INFO"$'\n'
+      [[ "$PY_SEEN" == *$'\n'"$PY_KEY"$'\n'* ]] && continue
+      PY_SEEN="$PY_SEEN$PY_KEY"$'\n'
       PY_CANDIDATES+=("$PY_PATH")
     else
+      [[ "$PY_REJECTED_SEEN" == *$'\n'"$PY_KEY"$'\n'* ]] && continue
+      PY_REJECTED_SEEN="$PY_REJECTED_SEEN$PY_KEY"$'\n'
       PY_REJECTED="$PY_REJECTED  - $PY_PATH: $PY_INFO"$'\n'
     fi
   done < <(type -ap "$PY_NAME" 2>/dev/null || true)
@@ -271,8 +287,8 @@ PY_LOG="$PREFIX/python-setup.log"   # venv/pip/mitmdump output; its tail is show
 AGY_PIN_VERSION="${AGY_PIN#*==}"
 
 # a working venv = mitmdump starts and reports the pinned version. This catches "pip said
-# ok, but the environment is broken" (python 3.14 without pyparsing, missing stdlib
-# modules, a foreign cryptography from PYTHONPATH) and an outdated pin
+# ok, but the environment is broken" (missing stdlib modules, a foreign cryptography
+# from PYTHONPATH) and an outdated pin
 venv_works() {
   local out
   [[ -x "$VENV/bin/mitmdump" ]] || return 1
@@ -325,7 +341,7 @@ else
     say "the existing venv is broken or outdated — rebuilding it"
     mv "$VENV" "$VENV_PREV"
   fi
-  if [[ -n "$PY_REJECTED" ]]; then
+  if [[ ${#PY_CANDIDATES[@]} -gt 0 && -n "$PY_REJECTED" ]]; then
     say "skipped interpreters:"; printf '%s' "$PY_REJECTED"
   fi
   VENV_OK=0
@@ -341,9 +357,9 @@ else
     [[ ! -e "$VENV_PREV" ]] || { mv "$VENV_PREV" "$VENV"; say "the previous venv is put back unchanged"; }
     {
       if [[ ${#PY_CANDIDATES[@]} -eq 0 ]]; then
-        echo "no usable Python 3.12/3.13 found:"
+        echo "no usable Python 3.12-3.14 found:"
         if [[ -n "$PY_REJECTED" ]]; then printf '%s' "$PY_REJECTED"
-        else echo "  - no python3.13 / python3.12 / python3 on PATH"; fi
+        else echo "  - no python3 / python3.14 / python3.13 / python3.12 on PATH"; fi
       else
         echo "a suitable Python was found, but venv/pip could not set up mitmproxy $AGY_PIN_VERSION:"
         printf '%s' "$PY_REJECTED"
@@ -351,7 +367,7 @@ else
       if [[ -s "$PY_LOG" ]]; then echo "last lines of $PY_LOG:"; tail -n 8 "$PY_LOG"; fi
     } >&2
     if [[ ${#PY_CANDIDATES[@]} -eq 0 ]]; then
-      err "install a complete Python 3.12/3.13 — $PY_DEV_HINT"
+      err "install a complete Python 3.12-3.14 — $PY_DEV_HINT"
     fi
     err "check the network and access to pypi.org (the log above has pip's error), then re-run"
   fi

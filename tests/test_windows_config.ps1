@@ -5,7 +5,7 @@ $parseErrors = $null
 $installerAst = [Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors) { throw ($parseErrors -join "`n") }
 $source = [IO.File]::ReadAllText($installerPath)
-$helperNames = @("ConvertTo-ProxyPort", "Test-PortBindable", "Select-ProxyPort", "WriteNoBom", "WriteBom", "Stop-OurProxy")
+$helperNames = @("ConvertTo-ProxyPort", "Test-PortBindable", "Select-ProxyPort", "Test-SupportedPythonVersion", "WriteNoBom", "WriteBom", "Stop-OurProxy")
 foreach ($name in $helperNames) {
   $definition = $installerAst.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
   if (@($definition).Count -ne 1) { throw "Expected exactly one $name helper" }
@@ -23,6 +23,14 @@ function Assert-Throws($action, $expectedMessage) {
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ("agy-windows-config-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $scratch | Out-Null
 try {
+  foreach ($supported in @("Python 3.12.0", "Python 3.12.9", "Python 3.13.2", "Python 3.14.0", "Python 3.14.1rc1", "Python 3.14.0+")) {
+    Assert-True (Test-SupportedPythonVersion $supported) "Expected supported Python version: '$supported'"
+  }
+  foreach ($unsupported in @("", $null, "Python 3.11.11", "Python 3.15.0", "Python 3.120.0", "Python 3.14.", "not Python 3.14.0", "garbage`nPython 3.14.0", "Python 3.14.1 not found", "Python 3.14.1`nextra")) {
+    Assert-True (-not (Test-SupportedPythonVersion $unsupported)) "Expected unsupported Python version: '$unsupported'"
+  }
+  Assert-True (-not (Test-SupportedPythonVersion @("Python 3.14.0", "extra"))) "Expected array Python version output to be rejected"
+
   foreach ($valid in @(@("1", 1), @("65535", 65535), @("0008090", 8090), @("00001", 1), @(("0" * 1000 + "12"), 12))) {
     Assert-True ((ConvertTo-ProxyPort $valid[0]) -eq $valid[1]) "Port did not normalize: $($valid[0])"
   }

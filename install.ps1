@@ -1,7 +1,7 @@
 ﻿# ============================================================================
 # agy-region-fixer — Antigravity CLI region bypass, Windows installer
-# Requirements: Windows 10/11, Python 3.12 or 3.13 from python.org (tick
-#             "Add to PATH"; mitmproxy 12.x does not support 3.14+ or <3.12),
+# Requirements: Windows 10/11, Python 3.12, 3.13, or 3.14 from python.org (tick
+#             "Add to PATH"; mitmproxy 12.x requires >=3.12, this installer supports 3.12-3.14),
 #             an installed and logged-in Antigravity CLI (run agy login beforehand).
 # Administrator rights are NOT needed (HKCU proxy autostart and user tasks).
 #
@@ -89,21 +89,24 @@ if (-not [string]::IsNullOrEmpty($env:AGY_BYPASS_PORT)) {
 # --- python ----------------------------------------------------------------
 # We deliberately do not use "py -3": the launcher sometimes passes -3 to python.exe
 # as a script argument (seen in CI) and breaks the venv; python/python3 cover everything.
-# mitmproxy 12.x requires python >=3.12, <3.14: on 3.14 pip silently installs a broken
-# environment, so we pick only a suitable version.
+# mitmproxy 12.x requires python >=3.12; this installer supports 3.12-3.14 (the tested versions).
+function Test-SupportedPythonVersion([object]$VersionOutput) {
+  if ($VersionOutput -isnot [string]) { return $false }
+  return ($VersionOutput -cmatch '\APython (3\.12|3\.13|3\.14)\.\d+(?:(?:a|b|rc)\d+)?\+?[ \t]*\z')
+}
 $py = $null
 foreach ($c in @("python3", "python")) {
   try {
     $v = & $c --version 2>$null
     if (-not $?) { continue }
-    if ($v -match "Python (3\.12|3\.13)\.") { $py = $c; break }
+    if (Test-SupportedPythonVersion $v) { $py = $c; break }
     if (-not $script:pyWarn) {
-      Say "$v is not suitable (3.12/3.13 required for mitmproxy) — looking further"
+      Say "$v is not suitable (supported versions: 3.12-3.14) — looking further"
       $script:pyWarn = $true
     }
   } catch {}
 }
-if (-not $py) { Die "Python 3.12 or 3.13 not found. Install it from python.org (tick 'Add to PATH') and re-run." }
+if (-not $py) { Die "Python 3.12, 3.13, or 3.14 not found. Install it from python.org (tick 'Add to PATH') and re-run." }
 Say "Python: $(& $py --version)"
 
 # --- venv + mitmproxy ------------------------------------------------------
@@ -203,7 +206,7 @@ if (-not (Test-Path -LiteralPath $venvMitm)) {
   & $pip install --quiet $PIN
   if ($LASTEXITCODE -ne 0) { Stop-VenvSetup "failed to install mitmproxy (check the network and access to pypi.org)" }
 }
-# catch "pip said OK but the environment is broken" (happened on python 3.14: no pyparsing)
+# catch "pip said OK but the environment is broken" (e.g. missing stdlib modules or foreign PYTHONPATH)
 if (-not (Test-MitmWorks)) {
   $why = ((Invoke-MitmVersion).Text -split "`n" | Select-Object -Last 2) -join " "
   Stop-VenvSetup "mitmproxy does not start with $(& $py --version): $why"

@@ -71,7 +71,7 @@ curl -fsSL https://raw.githubusercontent.com/nazavod777/agy-region-fixer/master/
 ```
 
 </td></tr>
-<tr><td width="260"><img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows"><br><sub>10/11 · Python 3.12/3.13 from python.org, no admin rights needed</sub></td><td>
+<tr><td width="260"><img src="assets/c-windows.svg" height="20" align="absmiddle" alt="Windows"><br><sub>10/11 · Python 3.12–3.14 from python.org, no admin rights needed</sub></td><td>
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (irm https://raw.githubusercontent.com/nazavod777/agy-region-fixer/master/install.ps1)"
@@ -87,7 +87,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (irm https://raw.git
 
 ### 📋 Requirements
 
-- <img src="assets/c-python.svg" height="20" align="absmiddle" alt="Python"> **3.12 or 3.13** (required by mitmproxy 12.x), a complete build with `ctypes`, `ssl` and `zlib`. The installer checks every `python3.13`/`python3.12`/`python3` on `PATH` and skips incomplete ones — e.g. a self-built Python without `libffi-dev`
+- <img src="assets/c-python.svg" height="20" align="absmiddle" alt="Python"> **3.12, 3.13, or 3.14** (mitmproxy 12.x requires Python >=3.12; these installers support the tested 3.12–3.14 range). On Linux/macOS, `install.sh` requires a complete build with `ctypes`, `ssl`, and `zlib` (plus `compression.zstd` on 3.14), scans every `python3`/`python3.14`/`python3.13`/`python3.12` on `PATH`, and skips incomplete ones (e.g. a self-built Python without `libffi-dev`, or Python 3.14 without `libzstd-dev`); on Windows, `install.ps1` checks `python3`/`python` versions and verifies the built venv with `mitmdump --version`
 - <img src="assets/c-curl.svg" height="20" align="absmiddle" alt="curl">, and an installed, logged-in Antigravity CLI
 - 📦 **Any way of installing `agy`** — the installer finds it the way your own shell does (`sudo` hides `~/.local/bin`, `/snap/bin`, nvm, bun, cargo…):
   - <img src="assets/c-npm.svg" height="20" align="absmiddle" alt="npm"> <img src="assets/c-nodejs.svg" height="20" align="absmiddle" alt="Node.js"> <img src="assets/c-bun.svg" height="20" align="absmiddle" alt="Bun"> <img src="assets/c-homebrew.svg" height="20" align="absmiddle" alt="Homebrew"> <img src="assets/c-cargo.svg" height="20" align="absmiddle" alt="Cargo"> a plain binary, an npm/brew/cargo link, a root-owned `/usr/local/bin/agy` → the binary is moved to `agy.real` and replaced by the shim;
@@ -204,13 +204,13 @@ It opens its own `CONNECT` tunnels and trusts exactly one file per check (no cur
 
 ## ✅ Test status
 
-The native GitHub Actions jobs linked below all passed on the current code (verified across all three OSes in [run 52640698953](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953) before updating these README links).
+The native GitHub Actions jobs linked below all passed on the current code before updating these README links: the 3-OS matrix verified Python 3.14 in [run 52646384516](https://github.com/nazavod777/agy-region-fixer/actions/runs/52646384516), and Ubuntu also verified Python 3.12 in [run 52646388498](https://github.com/nazavod777/agy-region-fixer/actions/runs/52646388498) ([job 162920607976](https://github.com/nazavod777/agy-region-fixer/actions/runs/52646388498/job/162920607976)).
 
 | <img src="assets/c-ubuntu.svg" height="20" align="absmiddle" alt="ubuntu-latest"> | <img src="assets/c-macos-latest.svg" height="20" align="absmiddle" alt="macos-latest"> | <img src="assets/c-windows-latest.svg" height="20" align="absmiddle" alt="windows-latest"> |
 |:---:|:---:|:---:|
-| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953/job/162901491774) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953/job/162901491212) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/52640698953/job/162901491736) |
+| [✅ systemd](https://github.com/nazavod777/agy-region-fixer/actions/runs/52646384516/job/162928464852) | [✅ launchd](https://github.com/nazavod777/agy-region-fixer/actions/runs/52646384516/job/162928414588) | [✅ HKCU Run + schtasks](https://github.com/nazavod777/agy-region-fixer/actions/runs/52646384516/job/162928417392) |
 
-The checks use a synthetic CLI and cover the proxy, `ca-bundle.pem`, `addon.py --verify-proxy --strict` (all five checks A–E: `*.googleapis.com` interception, wrong-CA rejection, non-Google TLS passthrough, and combined bundle trust), offline real-TLS regressions (including HTTP/1.1 and HTTP/2 live-streaming regressions), event-triggered automatic repair, watcher scenarios, and uninstall. CI does not test real `agy login` or real CLI requests to Google's API. Windows runs with administrator privileges and UAC disabled, so Task Scheduler under a standard user account and a real AppExecAlias remain unverified.
+The checks use a synthetic CLI and cover Python interpreter selection and venv version checks, the proxy, `ca-bundle.pem`, `addon.py --verify-proxy --strict` (all five checks A–E: `*.googleapis.com` interception, wrong-CA rejection, non-Google TLS passthrough, and combined bundle trust), offline real-TLS regressions (including HTTP/1.1 and HTTP/2 live-streaming regressions), event-triggered automatic repair, watcher scenarios, and uninstall. CI does not test real `agy login` or real CLI requests to Google's API. Windows runs with administrator privileges and UAC disabled, so Task Scheduler under a standard user account and a real AppExecAlias remain unverified.
 
 The earlier live Linux check with the real CLI and model returned `BYPASS_OK`; it is a historical result, not a new check of this revision.
 

@@ -18,6 +18,11 @@ on:
         type: choice
         default: all
         options: [all, ubuntu-latest, windows-latest, macos-latest]
+      python:
+        description: Python version to verify
+        type: choice
+        default: "3.14"
+        options: ["3.14", "3.13", "3.12"]
 
 jobs:
   install-test:
@@ -28,13 +33,15 @@ jobs:
         os: ${{ github.event_name == 'workflow_dispatch' && fromJSON(inputs.platform == 'all' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || format('["{0}"]', inputs.platform)) || fromJSON('["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      EXPECTED_PYTHON: ${{ github.event_name == 'workflow_dispatch' && inputs.python || '3.14' }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Setup python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ env.EXPECTED_PYTHON }}
 
       # Fake agy: the installer will find it, hide it as agy.real and install the shim.
       # Padding to 12 MB with "x" characters in a comment: the file passes heal validation (≥10 MB)
@@ -67,11 +74,14 @@ jobs:
           if [[ "$(uname -s)" == "Linux" ]]; then
             # GH runner is not root; sudo is passwordless but -E is ignored by it — pass PATH and port explicitly
             sudo env "PATH=$PATH" "AGY_BYPASS_PORT=$AGY_BYPASS_PORT" bash install.sh
+            PREFIX="/opt/agy-region-fixer"
           else
             # macOS: launchd as the user, sudo not needed. /bin/bash is the system bash 3.2
             # that `curl | bash` gets, not a newer brew bash from PATH
             /bin/bash install.sh
+            PREFIX="$HOME/.agy-region-fixer"
           fi
+          "$PREFIX/venv/bin/python" -c 'import os, sys; actual = "%d.%d" % sys.version_info[:2]; expected = os.environ["EXPECTED_PYTHON"]; assert actual == expected, f"venv Python {actual} != expected {expected}"'
         env:
           AGY_BYPASS_PORT: "8090"
 
@@ -85,7 +95,13 @@ jobs:
       - name: Run installer (windows)
         if: runner.os == 'Windows'
         shell: powershell   # Windows PowerShell 5.1, as in the README
-        run: ./install.ps1
+        run: |
+          ./install.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $actual = (& "$env:USERPROFILE\.agy-region-fixer\venv\Scripts\python.exe" -c "import sys; print(str(sys.version_info[0]) + chr(46) + str(sys.version_info[1]))" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXPECTED_PYTHON) {
+            throw "Unexpected Windows venv Python version: got '$actual', expected '$env:EXPECTED_PYTHON'"
+          }
         env:
           AGY_BYPASS_PORT: "8090"
 
@@ -322,10 +338,26 @@ jobs:
           printf '#!/bin/sh\nPYTHONPATH=/tmp/brokenpy/site exec %s "$@"\n' "$(command -v python3)" > /tmp/brokenpy/python3.13
           chmod +x /tmp/brokenpy/python3.13
           if /tmp/brokenpy/python3.13 -c 'import ctypes' 2>/dev/null; then echo "FAIL: the test wrapper is not broken"; exit 1; fi
+          # on Python 3.14+, also plant a python3.14 wrapper missing stdlib _zstd (like a
+          # source build without libzstd-dev): the installer must skip it and proceed
+          CHECK_ZSTD=0
+          if python3 -c 'import sys; sys.exit(0 if sys.version_info[:2] >= (3, 14) else 1)'; then
+            CHECK_ZSTD=1
+            mkdir -p /tmp/brokenpy/site-zstd
+            echo 'import sys; sys.modules["_zstd"] = None' > /tmp/brokenpy/site-zstd/sitecustomize.py
+            printf '#!/bin/sh\nPYTHONPATH=/tmp/brokenpy/site-zstd exec %s "$@"\n' "$(command -v python3)" > /tmp/brokenpy/python3.14
+            chmod +x /tmp/brokenpy/python3.14
+            if /tmp/brokenpy/python3.14 -c 'import compression.zstd' 2>/dev/null; then echo "FAIL: the zstd test wrapper is not broken"; exit 1; fi
+          fi
           cd /tmp/pipe
           sudo env "PATH=/tmp/brokenpy:$PATH" "AGY_ADDON_URL=$ADDON_URL" AGY_BYPASS_PORT=8091 AGY_BYPASS_PREFIX=/opt/agy-pipe-test bash install.sh | tee /tmp/pipe/install.out
+          /opt/agy-pipe-test/venv/bin/python -c 'import os, sys; actual = "%d.%d" % sys.version_info[:2]; expected = os.environ["EXPECTED_PYTHON"]; assert actual == expected, f"pipe venv Python {actual} != expected {expected}"'
           grep -q '/tmp/brokenpy/python3.13: .* without stdlib modules: ctypes' /tmp/pipe/install.out \
             || { echo "FAIL: the broken python3.13 was not skipped"; exit 1; }
+          if [[ "$CHECK_ZSTD" -eq 1 ]]; then
+            grep -q '/tmp/brokenpy/python3.14: .* without stdlib modules: compression.zstd' /tmp/pipe/install.out \
+              || { echo "FAIL: the broken python3.14 was not skipped"; exit 1; }
+          fi
           grep -q 'ineligibleTiers' /opt/agy-pipe-test/addon.py
           if grep -qE '@@LOG@@|@@VERBOSE_FLAG@@' /opt/agy-pipe-test/addon.py; then echo "FAIL: placeholders were not substituted"; exit 1; fi
           test -f /opt/agy-pipe-test/ca/mitmproxy-ca-cert.pem
@@ -350,7 +382,7 @@ jobs:
           sudo chmod 755 "$STORE/agy"
           mkdir -p "$HOME/.nix-profile"; ln -sfn "$STORE" "$HOME/.nix-profile/bin"   # a whole bin dir is linked, as nix does
           SUM="$(sha256sum "$STORE/agy" | cut -d' ' -f1)"
-          # Keep setup-python's interpreter: Ubuntu 26's system Python is too new for mitmproxy 12.x.
+          # Keep setup-python's interpreter so tests use the selected Python version instead of Ubuntu's system Python.
           # The owner's CLI directories stay absent, as with sudo's secure_path.
           SECURE_PATH="$(dirname "$(command -v python)"):/usr/sbin:/usr/bin:/sbin:/bin"
           sudo env "PATH=$SECURE_PATH" AGY_BYPASS_PORT=8092 AGY_BYPASS_PREFIX=/opt/agy-launcher-test bash install.sh | tee /tmp/launcher.out

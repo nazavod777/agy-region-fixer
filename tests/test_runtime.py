@@ -534,5 +534,169 @@ printf 'UNEXPECTED_COMPLETION\\n'
         self.assert_bindable(port)
 
 
+@unittest.skipUnless(os.name == "posix" and BASH, "Unix Bash is unavailable")
+class PythonSelectionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = (ROOT / "install.sh").read_text(encoding="utf-8")
+        selection = re.search(
+            r"^PY_REQUIRED_MODULES=.*?(?=^# escape a string for XML)",
+            source, re.M | re.S,
+        )
+        if selection is None:
+            raise AssertionError("Installer Python selection block is missing")
+        cls.selection_block = selection[0]
+        skipped_report = re.search(
+            r"^  if \[\[ \$\{#PY_CANDIDATES\[@\]\} -gt 0 && -n \"\$PY_REJECTED\" \]\]; then\n.*?^  fi$",
+            source, re.M | re.S,
+        )
+        if skipped_report is None:
+            raise AssertionError("Installer skipped-interpreter report is missing")
+        cls.skipped_report = skipped_report[0]
+        zero_report = re.search(
+            r"^      if \[\[ \$\{#PY_CANDIDATES\[@\]\} -eq 0 \]\]; then\n.*?^      fi$",
+            source, re.M | re.S,
+        )
+        if zero_report is None:
+            raise AssertionError("Installer zero-candidate error block is missing")
+        cls.zero_report = zero_report[0]
+
+    def setUp(self):
+        SCRATCH.mkdir(exist_ok=True)
+        self.directory = tempfile.TemporaryDirectory(prefix="py-", dir=SCRATCH)
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name)
+
+    def make_fake_python(self, path, version, blocked_modules=(), provide_zstd=False):
+        site = self.path / ("site-" + str(len(list(self.path.iterdir()))))
+        site.mkdir()
+        lines = [
+            "import sys, types",
+            "sys.version_info = %r" % ((version[0], version[1], version[2], "final", 0),),
+        ]
+        if provide_zstd:
+            lines.append(
+                "try:\n"
+                "    import compression.zstd\n"
+                "except Exception:\n"
+                "    pkg = types.ModuleType('compression'); pkg.__path__ = []\n"
+                "    sys.modules['compression'] = pkg\n"
+                "    sys.modules['compression.zstd'] = types.ModuleType('compression.zstd')"
+            )
+        for name in blocked_modules:
+            lines.append("sys.modules[%r] = None" % name)
+        (site / "sitecustomize.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "#!/bin/sh\nPYTHONPATH=%s exec %s \"$@\"\n"
+            % (shlex.quote(str(site)), shlex.quote(sys.executable)),
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+        return path
+
+    def run_selection(self, path_dirs, include_report=False):
+        env = {"PATH": ":".join(str(d) for d in path_dirs), "LC_ALL": "C"}
+        script = (
+            "set -euo pipefail\n"
+            "say() { printf '==> %s\\n' \"$*\"; }\n"
+            + self.selection_block
+            + ("\n" + self.skipped_report + "\n"
+               "if [[ ${#PY_CANDIDATES[@]} -eq 0 ]]; then\n"
+               + self.zero_report + "\nfi\n"
+               if include_report else "")
+            + "\nprintf 'CANDS=%s\\n' \"${PY_CANDIDATES[*]-}\"\n"
+            "printf 'REJECTED_START\\n%sREJECTED_END\\n' \"$PY_REJECTED\"\n"
+        )
+        result = subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_python_check_accepts_312_to_314_and_rejects_other_or_incomplete(self):
+        cases = [
+            ("py312", (3, 12, 9), (), False, "OK\t"),
+            ("py313", (3, 13, 2), (), False, "OK\t"),
+            ("py314", (3, 14, 0), (), True, "OK\t"),
+            ("py311", (3, 11, 11), (), False, "NO\t"),
+            ("py315", (3, 15, 0), (), True, "NO\t"),
+            ("py313_no_ctypes", (3, 13, 2), ("_ctypes",), False, "without stdlib modules: ctypes"),
+            ("py314_no_zstd", (3, 14, 0), ("_zstd",), False, "without stdlib modules: compression.zstd"),
+        ]
+        for label, version, blocked, provide_zstd, expected in cases:
+            with self.subTest(label=label):
+                fake = self.make_fake_python(self.path / label, version, blocked, provide_zstd)
+                script = (
+                    "set -euo pipefail\n"
+                    + self.selection_block
+                    + "\npython_check " + shlex.quote(str(fake)) + "\n"
+                )
+                result = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, result.stdout)
+                if expected.startswith("OK"):
+                    parts = result.stdout.rstrip("\n").split("\t")
+                    self.assertEqual(len(parts), 3, result.stdout)
+                    self.assertEqual(parts[1], parts[2])
+                    self.assertEqual(parts[1], os.path.realpath(sys.executable))
+                else:
+                    parts = result.stdout.rstrip("\n").split("\t")
+                    self.assertEqual(len(parts), 3, result.stdout)
+                    self.assertEqual(parts[0], "NO")
+                    self.assertEqual(parts[1], os.path.realpath(str(fake)))
+
+    def test_rejected_symlinks_deduplicate_while_distinct_wrappers_stay_and_print_once(self):
+        primary = self.path / "primary"
+        alias = self.path / "alias"
+        primary.mkdir()
+        alias.mkdir()
+        bad_real = self.make_fake_python(primary / "python3", (3, 11, 8))
+        (alias / "python3").symlink_to(bad_real)
+        wrapper_ctypes = self.make_fake_python(primary / "python3.13", (3, 13, 2), ("_ctypes",))
+        wrapper_zstd = self.make_fake_python(primary / "python3.14", (3, 14, 0), ("_zstd",))
+
+        output = self.run_selection([primary, alias], include_report=True)
+        report_section = output.split("CANDS=", 1)[0]
+        self.assertNotIn("==> skipped interpreters:", report_section)
+        self.assertEqual(report_section.count("no usable Python 3.12-3.14 found:"), 1)
+        rejected_section = output.split("REJECTED_START\n", 1)[1].split("REJECTED_END\n", 1)[0]
+        self.assertEqual(report_section.count(str(bad_real) + ":"), 1, output)
+        self.assertEqual(rejected_section.count(str(bad_real) + ":"), 1, output)
+        self.assertNotIn(str(alias / "python3") + ":", rejected_section)
+        self.assertIn(str(wrapper_ctypes) + ":", rejected_section)
+        self.assertIn(str(wrapper_zstd) + ":", rejected_section)
+        self.assertEqual(report_section.count("without stdlib modules: ctypes"), 1, output)
+        self.assertEqual(report_section.count("without stdlib modules: compression.zstd"), 1, output)
+
+    def test_skipped_header_prints_when_a_usable_candidate_exists(self):
+        broken_dir = self.path / "broken"
+        good_dir = self.path / "good"
+        wrapper = self.make_fake_python(broken_dir / "python3.14", (3, 14, 0), ("_zstd",))
+        good = self.make_fake_python(good_dir / "python3.12", (3, 12, 9))
+
+        output = self.run_selection([broken_dir, good_dir], include_report=True)
+        self.assertIn("==> skipped interpreters:", output)
+        self.assertIn(str(wrapper) + ": 3.14.0 without stdlib modules: compression.zstd", output)
+        self.assertIn("CANDS=" + str(good) + "\n", output)
+        self.assertNotIn("no usable Python 3.12-3.14 found:", output)
+
+    def test_default_python3_is_preferred_when_usable_and_falls_back_otherwise(self):
+        preferred_dir = self.path / "preferred"
+        fallback_dir = self.path / "fallback"
+        py3 = self.make_fake_python(preferred_dir / "python3", (3, 12, 9))
+        py314 = self.make_fake_python(fallback_dir / "python3.14", (3, 14, 0), provide_zstd=True)
+
+        output = self.run_selection([preferred_dir, fallback_dir])
+        candidates = output.split("CANDS=", 1)[1].splitlines()[0].split()
+        # Both fake wrappers exec sys.executable, so OK deduplication keeps only the first hit.
+        self.assertEqual(candidates, [str(py3)], output)
+
+        broken_dir = self.path / "broken-default"
+        broken_py3 = self.make_fake_python(broken_dir / "python3", (3, 14, 0), ("_zstd",))
+        output = self.run_selection([broken_dir, fallback_dir], include_report=True)
+        candidates = output.split("CANDS=", 1)[1].splitlines()[0].split()
+        self.assertEqual(candidates, [str(py314)], output)
+        self.assertIn(str(broken_py3) + ": 3.14.0 without stdlib modules: compression.zstd", output)
+
+
 if __name__ == "__main__":
     unittest.main()
